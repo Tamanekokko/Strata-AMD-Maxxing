@@ -97,6 +97,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/tp2_p2p.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/core/verify.hpp"
@@ -5889,6 +5890,30 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: %zu native projection matrices, %.2f MiB of weights, in %.1f s\n",
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+        if (o.peer_device >= 1 && !multi_gpu && strata::core::Tp2P2p::env_enabled() && std::getenv("STRATA_TP2_DENSE_FINE") != nullptr) {
+            if (!native_dense.mirror_peer_tp2(wt, o.peer_device, err)) {
+                std::fprintf(stderr, "strata generate: %s (continuing without dense TP=2)\n", err.c_str());
+                err.clear();
+            }
+        }
+        if (o.peer_device >= 1 && !multi_gpu && strata::core::Tp2P2p::gdn_env_enabled()) {
+            if (!strata::core::Tp2P2p::prepare_gdn_weights(g, wt, 0, o.peer_device, err)) {
+                std::fprintf(stderr, "strata generate: %s (continuing without GDN TP=2)\n", err.c_str());
+                err.clear();
+            }
+        }
+        if (o.peer_device >= 1 && !multi_gpu && strata::core::Tp2P2p::shared_env_enabled()) {
+            if (!strata::core::Tp2P2p::prepare_shared_weights(g, wt, 0, o.peer_device, err)) {
+                std::fprintf(stderr, "strata generate: %s (continuing without Shared Expert TP=2)\n", err.c_str());
+                err.clear();
+            }
+        }
+        if (o.peer_device >= 1 && !multi_gpu && strata::core::Tp2P2p::qsa_env_enabled()) {
+            if (!strata::core::Tp2P2p::prepare_qsa_weights(g, wt, 0, o.peer_device, err)) {
+                std::fprintf(stderr, "strata generate: %s (continuing without QSA TP=2)\n", err.c_str());
+                err.clear();
+            }
+        }
     }
     // ---- THE LAYER SPLIT'S SPILL WALK, STEP 1: THE TRIM.  CUDA0 holds the whole dense set now; every later card is about to load a copy of it (3.5 GiB for IQ3_S), which on a
     // card that is short (two 8 GB cards: 6 of 6 starts failed in 0.2.10) is what leaves its expert cache and its prompt path no room.  A card that cannot afford the copy
@@ -8154,7 +8179,9 @@ int main(int argc, char** argv) {
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
-        if (!native_head.load(o.native_head_shards, g.n_embd, n_vocab, err)) {
+        const bool want_tp2 = (o.peer_device >= 1 && strata::core::Tp2P2p::env_enabled());
+        if (!(want_tp2 ? native_head.load_tp2(o.native_head_shards, g.n_embd, n_vocab, o.peer_device, err)
+                       : native_head.load(o.native_head_shards, g.n_embd, n_vocab, err))) {
             std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str());
             return 1;
         }
@@ -9852,7 +9879,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto tp0 = Clock::now();
-        if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib, o.peer_slots,
+        const int tp2_extra_res = strata::core::Tp2P2p::env_enabled() ? 128 : 0;
+        if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib + tp2_extra_res, o.peer_slots,
                        err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;

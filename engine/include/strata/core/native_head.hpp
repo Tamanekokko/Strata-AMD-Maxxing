@@ -24,6 +24,15 @@ public:
     NativeHead& operator=(const NativeHead&) = delete;
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err);
+    /// RDNA4 2GPU TP=2: split output.weight rows across current device (dev0) and peer_dev (dev1).
+    bool load_tp2(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, int peer_dev, std::string& err);
+    bool tp2() const { return weights_peer_ != nullptr && peer_dev_ >= 0; }
+    const void* weights_peer() const { return weights_peer_; }
+    int peer_device() const { return peer_dev_; }
+    int n_out0() const { return tp2() ? n_out0_ : n_out_; }
+    int n_out1() const { return tp2() ? n_out1_ : 0; }
+    /// Gather a subset of vocabulary rows (used by MTP draft head) into dst on current device (dev0).
+    bool gather_subset_rows(const std::vector<int32_t>& vocab_ids, void* dst_dev0, std::string& err) const;
     void unload();
     /// Moves the loaded weights from VRAM to mapped pinned host memory (a card too short for it: every logits row then reads them over PCIe).  False: not loaded, already
     /// on the host, or a repacked layout that stays in VRAM.
@@ -52,6 +61,11 @@ private:
     int n_in_ = 0, n_out_ = 0;
     int type_ = -1;
     int device_ = -1;
+    void* weights_peer_ = nullptr;
+    void* scratch_peer_ = nullptr;
+    void* logits_peer_ = nullptr;
+    int peer_dev_ = -1;
+    int n_out0_ = 0, n_out1_ = 0;
 };
 
 /// Plan v0.3 P6: `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row

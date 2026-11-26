@@ -91,6 +91,10 @@ struct WeightRef {
     void* native_q8_1 = nullptr;
     int native_type = -1;
     uint64_t native_bytes = 0;   ///< the size of `native_data`'s payload (BW-5: the L2 prefetch of the next layer's weights)
+    /// RDNA4 2GPU TP=2: second half of rows [native_peer_n_out0 .. ne1) mirrored on peer GPU1.
+    const void* native_peer_data = nullptr;
+    int native_peer_n_out0 = 0;
+    int native_peer_n_out1 = 0;
     /// S23 experiment (STRATA_HC_Q8=1): a hyper-connection projection's Q8_0 bytes as the GGUF stores them, owned by
     /// NativeDense, for the verify window's read (every other path keeps the pack's BF16 `data`)
     const void* hc_q8 = nullptr;

@@ -1,4 +1,5 @@
 #include "strata/core/native_dense.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
 #include <cstdlib>
@@ -331,6 +332,12 @@ void NativeDense::release() {
     scratch_ = nullptr;
     weights_.clear();
     packed_keys_.clear();
+    if (peer_arena_ != nullptr && peer_dev_ >= 0) {
+        const OnDevice on_peer(peer_dev_);
+        (void) cudaFree(peer_arena_);
+    }
+    peer_arena_ = nullptr;
+    peer_dev_ = -1;
     layer_bytes_.clear();
     bytes_ = 0;
 }
@@ -705,4 +712,80 @@ void NativeDense::hc_bf16_release(void* stream, int slot, int cls) {
     cudaEventRecord(g_hc_ev[dev][slot], (cudaStream_t) stream);
     g_hc_ev_set[dev][slot] = true;
 }
+
+bool NativeDense::mirror_peer_tp2(WeightTable& table, int peer_dev, std::string& err) {
+    if (peer_dev < 0) return true;
+    auto is_tp2_dense = [](const std::string& name) -> bool {
+        auto ends = [&](const char* suf) {
+            const size_t sl = std::strlen(suf);
+            return name.size() >= sl && name.compare(name.size() - sl, sl, suf) == 0;
+        };
+        return ends(".attn_qkv.weight") || ends(".attn_gate.weight") || ends(".ssm_out.weight") ||
+               ends(".attn_q.weight") || ends(".attn_output.weight");
+    };
+    struct Entry {
+        WeightRef* ref;
+        int n_out0;
+        int n_out1;
+        uint64_t src_off;
+        uint64_t bytes1;
+        uint64_t dst_off;
+    };
+    std::vector<Entry> items;
+    uint64_t total = 0;
+    for (const auto& kv : table.all()) {
+        const WeightRef& r = kv.second;
+        if (!is_tp2_dense(kv.first)) continue;
+        if (r.native_data == nullptr || r.native_bytes == 0 || r.ne1 <= 0 || (r.ne1 % 64) != 0) continue;
+        if (r.ne0 <= 0 || r.ne0 > 8192 || r.ne1 > 16384) continue;
+        const int n_out0 = ((int) r.ne1 / 2) & ~63;
+        const int n_out1 = (int) r.ne1 - n_out0;
+        if (n_out0 <= 0 || n_out1 <= 0 || n_out1 > 8192) continue;
+        const uint64_t row_b = r.native_bytes / (uint64_t) r.ne1;
+        if (row_b * (uint64_t) r.ne1 != r.native_bytes) continue;
+        const uint64_t off = (total + 255ull) & ~255ull;
+        const uint64_t b1 = (uint64_t) n_out1 * row_b;
+        items.push_back({const_cast<WeightRef*>(&r), n_out0, n_out1, (uint64_t) n_out0 * row_b, b1, off});
+        total = off + b1;
+    }
+    if (items.empty()) return true;
+    void* arena = nullptr;
+    {
+        const OnDevice on_peer(peer_dev);
+        if (cudaMalloc(&arena, total) != cudaSuccess) {
+            err = "native dense tp2: peer GPU arena allocation failed";
+            return false;
+        }
+    }
+    std::vector<uint8_t> staging;
+    for (const auto& it : items) {
+        if (staging.size() < it.bytes1) staging.resize(it.bytes1);
+        const uint8_t* src0 = static_cast<const uint8_t*>(it.ref->native_data) + it.src_off;
+        if (cudaMemcpy(staging.data(), src0, it.bytes1, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            const OnDevice on_peer(peer_dev);
+            (void) cudaFree(arena);
+            err = "native dense tp2: D2H copy failed";
+            return false;
+        }
+        {
+            const OnDevice on_peer(peer_dev);
+            if (cudaMemcpy(static_cast<uint8_t*>(arena) + it.dst_off, staging.data(), it.bytes1, cudaMemcpyHostToDevice) != cudaSuccess) {
+                (void) cudaFree(arena);
+                err = "native dense tp2: H2D peer copy failed";
+                return false;
+            }
+        }
+    }
+    for (const auto& it : items) {
+        it.ref->native_peer_data = static_cast<const uint8_t*>(arena) + it.dst_off;
+        it.ref->native_peer_n_out0 = it.n_out0;
+        it.ref->native_peer_n_out1 = it.n_out1;
+    }
+    peer_arena_ = arena;
+    peer_dev_ = peer_dev;
+    std::fprintf(stderr, "strata generate: TP=2 dense mirror: %zu matrices (%.1f MiB) mirrored to GPU%d\n",
+                 items.size(), (double) total / 1048576.0, peer_dev);
+    return true;
+}
+
 } // namespace strata::core

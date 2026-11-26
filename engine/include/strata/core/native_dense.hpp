@@ -27,6 +27,8 @@ public:
     /// Frees the uploaded matrices and the scratch, so `load` can run again.  The WeightRefs that pointed at them
     /// must not be used afterwards (the caller reloads their table too).
     void release();
+    /// RDNA4 2GPU TP=2: mirror second half of heavy dense GEMV matrices (GDN qkv/gate/out, QSA q/out) onto peer_dev.
+    bool mirror_peer_tp2(WeightTable& table, int peer_dev, std::string& err);
     /// The uploaded bytes of layers [lo, hi).
     uint64_t bytes_in(int64_t lo, int64_t hi) const;
     /// Plan v0.3 P1: the canonical tensor names `load` would serve natively from these shards (eligible name,
@@ -76,5 +78,7 @@ private:
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
     std::vector<uint64_t> layer_bytes_;   ///< uploaded bytes per layer
+    void* peer_arena_ = nullptr;
+    int peer_dev_ = -1;
 };
 } // namespace strata::core

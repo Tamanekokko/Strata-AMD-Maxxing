@@ -1,4 +1,5 @@
 #include "strata/core/native_head.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -27,6 +28,17 @@ void NativeHead::unload() {
     if (scratch_) cudaFree(scratch_);
     if (host_) cudaFreeHost(host_);   // the mapped-host fallback (weights_ is its device alias)
     else if (weights_) cudaFree(weights_);
+    if (peer_dev_ >= 0) {
+        const OnDevice on_peer(peer_dev_);
+        if (weights_peer_) cudaFree(weights_peer_);
+        if (scratch_peer_) cudaFree(scratch_peer_);
+        if (logits_peer_) cudaFree(logits_peer_);
+    }
+    weights_peer_ = nullptr;
+    scratch_peer_ = nullptr;
+    logits_peer_ = nullptr;
+    peer_dev_ = -1;
+    n_out0_ = n_out1_ = 0;
     scratch_ = nullptr;
     weights_ = nullptr;
     host_ = nullptr;
@@ -141,6 +153,128 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
     }
 }
 
+bool NativeHead::load_tp2(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, int peer_dev, std::string& err) {
+    if (loaded()) { err = "native head is already loaded"; return false; }
+    if (peer_dev < 0 || n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256 || (n_out % 64) != 0) {
+        return load(shards, n_in, n_out, err);
+    }
+    try {
+        const strata::GgufModel model(shards);
+        err = strata::check_engine_architecture(model.meta());
+        if (!err.empty()) return false;
+        size_t at = 0;
+        const strata::TensorInfo* tensor = model.find("output.weight", &at);
+        const strata::GgufFile& gguf = model.shard(at);
+        if (!tensor || !strata::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2 ||
+            tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
+            err = "native head: expected a natively supported output.weight with the canonical head dimensions";
+            return false;
+        }
+        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        const uint64_t payload = gguf.file_size() - gguf.data_start();
+        if (tensor->offset > payload || bytes > payload - tensor->offset) {
+            err = "native head: truncated output.weight payload";
+            return false;
+        }
+        const int64_t n_out0 = (n_out / 2) & ~63LL;
+        const int64_t n_out1 = n_out - n_out0;
+        const uint64_t row_b = bytes / (uint64_t) n_out;
+        const uint64_t bytes0 = (uint64_t) n_out0 * row_b;
+        const uint64_t bytes1 = (uint64_t) n_out1 * row_b;
+        const uint8_t* raw = static_cast<const uint8_t*>(gguf.tensor_data(*tensor));
+        strata::platform::advise_willneed(raw, bytes);
+
+        int cur_dev = 0;
+        (void) cudaGetDevice(&cur_dev);
+        void *w0 = nullptr, *sc0 = nullptr;
+        void *w1 = nullptr, *sc1 = nullptr, *lg1 = nullptr;
+
+        cudaError_t st = cudaMalloc(&w0, bytes0);
+        if (st == cudaSuccess) st = cudaMalloc(&sc0, strata::kernels::native_q8_1_bytes((int) n_in, 1));
+        if (st == cudaSuccess) st = cudaMemcpy(w0, raw, bytes0, cudaMemcpyHostToDevice);
+        if (st != cudaSuccess) {
+            if (sc0) cudaFree(sc0);
+            if (w0) cudaFree(w0);
+            err = std::string("native head tp2 dev0 upload: ") + cudaGetErrorString(st);
+            return false;
+        }
+        {
+            const OnDevice on_peer(peer_dev);
+            st = cudaMalloc(&w1, bytes1);
+            if (st == cudaSuccess) st = cudaMalloc(&sc1, strata::kernels::native_q8_1_bytes((int) n_in, 1));
+            if (st == cudaSuccess) st = cudaMalloc(&lg1, (size_t) n_out1 * sizeof(float));
+            if (st == cudaSuccess) st = cudaMemcpy(w1, raw + bytes0, bytes1, cudaMemcpyHostToDevice);
+            if (st != cudaSuccess) {
+                if (lg1) cudaFree(lg1);
+                if (sc1) cudaFree(sc1);
+                if (w1) cudaFree(w1);
+            }
+        }
+        if (st != cudaSuccess) {
+            cudaFree(sc0); cudaFree(w0);
+            err = std::string("native head tp2 peer upload: ") + cudaGetErrorString(st);
+            return false;
+        }
+
+        weights_ = w0;
+        scratch_ = sc0;
+        host_ = nullptr;
+        device_ = cur_dev;
+        weights_peer_ = w1;
+        scratch_peer_ = sc1;
+        logits_peer_ = lg1;
+        peer_dev_ = peer_dev;
+        bytes_ = bytes;
+        n_in_ = (int) n_in;
+        n_out_ = (int) n_out;
+        n_out0_ = (int) n_out0;
+        n_out1_ = (int) n_out1;
+        type_ = (int) tensor->type;
+        std::fprintf(stderr, "strata generate: TP=2 native %s head split: GPU%d %d rows (%.1f MiB) + GPU%d %d rows (%.1f MiB)\n",
+                     strata::ggml_type_name((uint32_t) type_),
+                     device_, n_out0_, (double) bytes0 / 1048576.0,
+                     peer_dev_, n_out1_, (double) bytes1 / 1048576.0);
+        return true;
+    } catch (const std::exception& error) {
+        err = std::string("native head tp2: ") + error.what();
+        return false;
+    }
+}
+
+bool NativeHead::gather_subset_rows(const std::vector<int32_t>& vocab_ids, void* dst_dev0, std::string& err) const {
+    if (!loaded() || !tp2()) { err = "native head: not loaded in tp2 mode"; return false; }
+    const size_t rb = row_bytes();
+    const size_t bytes0 = (size_t) n_out0_ * rb;
+    const size_t bytes1 = (size_t) n_out1_ * rb;
+    std::vector<uint8_t> h0(bytes0), h1(bytes1);
+    {
+        const OnDevice on0(device_);
+        if (cudaMemcpy(h0.data(), weights_, bytes0, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "native head tp2 gather: D2H dev0 failed";
+            return false;
+        }
+    }
+    {
+        const OnDevice on1(peer_dev_);
+        if (cudaMemcpy(h1.data(), weights_peer_, bytes1, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "native head tp2 gather: D2H peer failed";
+            return false;
+        }
+    }
+    std::vector<uint8_t> out(vocab_ids.size() * rb);
+    for (size_t i = 0; i < vocab_ids.size(); ++i) {
+        const int32_t id = vocab_ids[i];
+        if (id < 0 || id >= n_out_) { err = "native head tp2 gather: vocab id out of range"; return false; }
+        const uint8_t* src = (id < n_out0_) ? (h0.data() + (size_t) id * rb) : (h1.data() + (size_t) (id - n_out0_) * rb);
+        std::memcpy(out.data() + i * rb, src, rb);
+    }
+    if (cudaMemcpy(dst_dev0, out.data(), out.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "native head tp2 gather: H2D dst failed";
+        return false;
+    }
+    return true;
+}
+
 bool NativeHead::to_host(std::string& err) {
     if (weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr)) return false;   // (repacked in place: those stay in VRAM)
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
@@ -170,7 +304,24 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         return false;
     }
     try {
-        if (type_ == 13) {
+        if (tp2()) {
+            strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
+            strata::kernels::native_mmvq(type_, weights_, scratch_, logits, n_in_, n_out0_, 1, stream);
+            const size_t q8_b = strata::kernels::native_q8_1_bytes(n_in_, 1);
+            std::vector<uint8_t> hq(q8_b);
+            cudaStreamSynchronize((cudaStream_t) stream);
+            cudaMemcpy(hq.data(), scratch_, q8_b, cudaMemcpyDeviceToHost);
+            std::vector<float> hl1((size_t) n_out1_);
+            {
+                const OnDevice on1(peer_dev_);
+                cudaMemcpy(scratch_peer_, hq.data(), q8_b, cudaMemcpyHostToDevice);
+                strata::kernels::native_mmvq(type_, weights_peer_, scratch_peer_, (float*) logits_peer_, n_in_, n_out1_, 1, nullptr);
+                cudaDeviceSynchronize();
+                cudaMemcpy(hl1.data(), logits_peer_, (size_t) n_out1_ * sizeof(float), cudaMemcpyDeviceToHost);
+            }
+            cudaMemcpyAsync(logits + n_out0_, hl1.data(), (size_t) n_out1_ * sizeof(float), cudaMemcpyHostToDevice, (cudaStream_t) stream);
+            cudaStreamSynchronize((cudaStream_t) stream);
+        } else if (type_ == 13) {
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);
