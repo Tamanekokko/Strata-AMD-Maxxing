@@ -2772,7 +2772,12 @@ __device__ __forceinline__ void ed_d42_rows(const uint8_t* const* wr, const int4
 // down (IQ4_NL: 32 sub-warps of 8 lanes; Q2_0: 16 of 16), R rows per lane, `rb` rows per block (a multiple of the
 // rows per pass; n_embd too).  The entries' h rows are contiguous in hq (entry e at e * ED_HB).
 template<int TD, int R>
-__global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+#if defined(__HIPCC__)
+__global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB * 2) expdec_down_kernel(
+#else
+__global__ void __launch_bounds__(256, STRATA_EXPDEC_MINB) expdec_down_kernel(
+#endif
+const unsigned long long* __restrict__ grp_ptr,
                                                                               const int32_t* __restrict__ grp_start,
                                                                               const int32_t* __restrict__ n_groups,
                                                                               const int32_t* __restrict__ ent_dst,
@@ -4103,19 +4108,39 @@ int env_int_or(const char* name, int dflt) {
 int g_expdec = -1;
 int expdec_mode() { if (g_expdec < 0) g_expdec = env_on("STRATA_EXPDEC") ? 1 : 0; return g_expdec; }
 int g_expdec_r = env_int_or("STRATA_EXPDEC_R", 1);          // gate/up rows per lane: 1, 2 (bench: R=1 wins on the 2080 Ti)
-int g_expdec_dr = env_int_or("STRATA_EXPDEC_DR", 4);        // down rows per lane: 1, 2, 4 (Q2_0: R=4 wins on both cards)
+int g_expdec_dr = env_int_or("STRATA_EXPDEC_DR", 0);        // 0 = auto (Q2_0: 4, IQ4_NL: 2 on HIP / 4 on CUDA)
 int g_expdec_minb = env_int_or("STRATA_EXPDEC_MINB", STRATA_EXPDEC_MINB);   // gate/up __launch_bounds__ min blocks: 2 (<= 128 regs) or 4 (<= 64)
+#if defined(__HIPCC__)
+int g_expdec_d20 = env_int_or("STRATA_EXPDEC_D20", 1);      // gfx1200: IQ4_NL down with R=2 wins (-3.3%, bit-exact)
+#else
 int g_expdec_d20 = env_int_or("STRATA_EXPDEC_D20", 0);      // 1: EXPDEC also for the IQ4_NL down (bench: no gain, default kernel)
+#endif
 // 1: EXPDEC for the down too (Q2_0; IQ4_NL with _D20).  Default 0: in the engine (nsys of a 131k decode on a 2080 Ti) the Q2_0 down
 // with EXPDEC was ~10% slower than the default kernel although the bench alone had it at 0.78.  Read at first use, so a per-architecture
 // default set at start (arch_defaults.cpp: gfx12) is seen; native_expert_set_expdec_params overrides.
 int g_expdec_down = -1;
+#if defined(__HIPCC__)
+int expdec_down_on() { if (g_expdec_down < 0) g_expdec_down = env_int_or("STRATA_EXPDEC_DOWN", 1) != 0 ? 1 : 0; return g_expdec_down; }
+#else
 int expdec_down_on() { if (g_expdec_down < 0) g_expdec_down = env_int_or("STRATA_EXPDEC_DOWN", 0) != 0 ? 1 : 0; return g_expdec_down; }
+#endif
 int g_expdec_rb = env_int_or("STRATA_EXPDEC_RB", 0);        // gate/up rows per block (0 = auto)
 int g_expdec_drb = env_int_or("STRATA_EXPDEC_DRB", 0);      // down rows per block (0 = auto)
+#if defined(__HIPCC__)
+int g_expdec_minblk = env_int_or("STRATA_EXPDEC_MINBLK", 256);   // gfx1200 (16 WGPs): 256 wins on gu + down (bit-exact)
+#else
 int g_expdec_minblk = env_int_or("STRATA_EXPDEC_MINBLK", 800);   // auto: the most rows per block that keep this many blocks
+#endif
 int expdec_r() { return g_expdec_r == 2 ? 2 : 1; }
-int expdec_dr() { return g_expdec_dr == 1 || g_expdec_dr == 2 ? g_expdec_dr : 4; }
+int expdec_dr(int td = 42) {
+    if (g_expdec_dr == 1 || g_expdec_dr == 2 || g_expdec_dr == 4) return g_expdec_dr;
+#if defined(__HIPCC__)
+    return td == 20 ? 2 : 4;
+#else
+    (void) td;
+    return 4;
+#endif
+}
 
 bool expdec_gu_ok(const NativeExpertLayout& L) {
     const bool fmt = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22;
@@ -4183,7 +4208,7 @@ void expdec_note(const NativeExpertLayout& L, bool gu, bool taken, cudaStream_t 
                              "(cap %lld groups)%s\n", dev, ty, R, g_expdec_minb >= 4 ? 4 : 2, rb, (2 * (int) L.n_ff + rb - 1) / rb,
                      (long long) gy, (long long) cap_groups, cs != cudaStreamCaptureStatusNone ? ", captured into a graph" : "");
     } else {
-        const int R = expdec_dr(), lanes = ty == 20 ? 8 : 16;
+        const int R = expdec_dr(ty), lanes = ty == 20 ? 8 : 16;
         const int rb = expdec_rows_per_block((int) L.n_embd, (256 / lanes) * R, cap_groups, g_expdec_drb);
         std::fprintf(stderr, "strata expdec: CUDA%d down type %d: expdec_down_kernel R %d, %d rows per block, grid %d x %lld "
                              "(cap %lld groups)%s\n", dev, ty, R, rb, ((int) L.n_embd + rb - 1) / rb, (long long) gy,
@@ -4219,7 +4244,7 @@ void expdec_down_r(int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigne
 template<int TD>
 void expdec_down_t(int64_t gy, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                    const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
-    switch (expdec_dr()) {
+    switch (expdec_dr(TD)) {
         case 1: expdec_down_r<TD, 1>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 2: expdec_down_r<TD, 2>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         default: expdec_down_r<TD, 4>(gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;

@@ -739,7 +739,17 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
         for (int l = 0; l < 4; ++l) {
             const uint2 e = g[((w[0] >> (8 * l)) & 255) | ((qh << (8 - 2 * l)) & 0x300)];
 #if defined(__HIPCC__)
+#if defined(__gfx1200__) || defined(__gfx1201__)
+            {
+                const uint32_t sb = (w[1] >> (8 * l)) & 255u;
+                const uint2* s16 = reinterpret_cast<const uint2*>(sgn);
+                const uint2 lo = s16[sb & 15u], hi = s16[sb >> 4];
+                q[2 * l]     = (e.x ^ lo.x) + lo.y;
+                q[2 * l + 1] = (e.y ^ hi.x) + hi.y;
+            }
+#else
             signed8t(e.x, e.y, sgn[(w[1] >> (8 * l)) & 255], q[2 * l], q[2 * l + 1]);
+#endif
 #else
             signed8(e.x, e.y, ((w[1] >> (8 * l)) & 255) * 0x01010101u, q[2 * l], q[2 * l + 1]);
 #endif
@@ -1763,6 +1773,8 @@ constexpr bool nw_capped(int wt) {
     return true;
 #elif defined(__gfx1151__) && (__clang_major__ == 23 || (__clang_major__ >= 24 && !defined(STRATA_W_NOCAP24)))
     return wt != T_IQ2_XS && wt != T_Q8_0;
+#elif (defined(__gfx1200__) || defined(__gfx1201__)) && __clang_major__ >= 24
+    return wt == T_IQ2_S;
 #else
     (void) wt;
     return false;
@@ -1822,16 +1834,27 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
-    __shared__ __align__(16) uint8_t wtbuf[2 * NW_ROWS * WLD];
-    uint8_t(*wt)[NW_ROWS][WLD] = reinterpret_cast<uint8_t(*)[NW_ROWS][WLD]>(wtbuf);
+#if STRATA_NAT_W12
+    constexpr int WLD_NW = (WT == T_IQ2_S) ? 72 : WLD;
+#else
+    constexpr int WLD_NW = WLD;
+#endif
+    __shared__ __align__(16) uint8_t wtbuf[2 * NW_ROWS * WLD_NW];
+    uint8_t(*wt)[NW_ROWS][WLD_NW] = reinterpret_cast<uint8_t(*)[NW_ROWS][WLD_NW]>(wtbuf);
     __shared__ __align__(16) float ws[2][NW_ROWS][4];           // their scales per 16 values
     __shared__ __align__(16) uint8_t sgrid[GB];
+#if STRATA_NAT_W12
+    constexpr int SGN = (WT == T_IQ2_S) ? 8
+                      : (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ3_XXS || WT == T_IQ3_S)
+                            ? sign_entries(WT) : 1;
+#else
     constexpr int SGN = (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S)
                             ? sign_entries(WT) : 1;
+#endif
     __shared__ __align__(16) uint4 ssign[SGN];                   // the signs of a sign byte, as byte masks
     __shared__ int srow[kTileRows];
     __shared__ float hs_sep[(GU && !ALIAS) ? kTileRows : 1][65];
-    static_assert(!ALIAS || (size_t) kTileRows * 65 * 4 <= (size_t) 2 * NW_ROWS * WLD, "H tile must fit the weight buffers");
+    static_assert(!ALIAS || (size_t) kTileRows * 65 * 4 <= (size_t) 2 * NW_ROWS * WLD_NW, "H tile must fit the weight buffers");
     float(*hs)[65] = ALIAS ? reinterpret_cast<float(*)[65]>(wtbuf) : hs_sep;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
@@ -1840,6 +1863,14 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         for (int i = tid; i < grid_bytes(WT) / 4; i += NW_THREADS) ((uint32_t*) sgrid)[i] = gs[i];
     }
     if constexpr (SGN > 1) {
+#if STRATA_NAT_W12
+        if constexpr (WT == T_IQ2_S) {
+            if (tid < 16) {
+                const uint32_t m0 = __vcmpne4(((uint32_t) tid * 0x01010101u) & 0x08040201u, 0);
+                reinterpret_cast<uint2*>(ssign)[tid] = make_uint2(m0, m0 & 0x01010101u);
+            }
+        } else
+#endif
         for (int i = tid; i < SGN; i += NW_THREADS) ssign[i] = sign_entry(i, SGN == 128);
     }
     uint32_t kv[4] = {0, 0, 0, 0};
@@ -1873,9 +1904,17 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
             uint32_t q[8];
             float s0, s1;
             convert<WT>(raw, sgrid, kv, q, s0, s1, ssign);
-            uint4* d = (uint4*) &wt[buf][ur][32 * uj];
-            d[0] = make_uint4(q[0], q[1], q[2], q[3]);
-            d[1] = make_uint4(q[4], q[5], q[6], q[7]);
+            if constexpr (WLD_NW % 16 == 0) {
+                uint4* d = (uint4*) &wt[buf][ur][32 * uj];
+                d[0] = make_uint4(q[0], q[1], q[2], q[3]);
+                d[1] = make_uint4(q[4], q[5], q[6], q[7]);
+            } else {
+                uint2* d = (uint2*) &wt[buf][ur][32 * uj];
+                d[0] = make_uint2(q[0], q[1]);
+                d[1] = make_uint2(q[2], q[3]);
+                d[2] = make_uint2(q[4], q[5]);
+                d[3] = make_uint2(q[6], q[7]);
+            }
             *(float2*) &ws[buf][ur][2 * uj] = make_float2(s0, s1);
         };
         __syncthreads();                                          // the previous item is done with the buffers
@@ -2822,7 +2861,7 @@ static int occ_blocks(bool w12, int type, bool gu) {
     // 3 blocks per WGP, measured on gfx1201 (R9700, hip_prefill_fused_iq, one layer, 8,192 tokens x top 10 over 512 experts): Q4_K / Q5_1 16.57 ms
     // on the default launch, 15.96 at 4 blocks, 15.54 at 3, 16.52 at 2; Q5_K / Q5_1 17.25 / 16.69 / 16.20 / 17.18; parity and outputs unchanged.
     if (type == T_Q4_K || type == T_Q5_K || type == T_Q5_1) return 3;
-    return gu && (type == T_IQ2_S || type == T_IQ2_XS) ? 3 : 4;
+    return gu && (type == T_IQ2_XS || (!w12 && type == T_IQ2_S)) ? 3 : (w12 ? 8 : 4);
 }
 #endif
 const DevInfo& dev_info() {

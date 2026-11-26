@@ -3424,7 +3424,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& e
             pp->H_g = (float*) take((size_t) Gr * kFF * 4);
         }
         if (any_peer_i8) {
-            pp->fr_xq = take((size_t) m.T_max * (size_t) (N / 32) * 36);
+            pp->fr_xq = take(std::max<size_t>((size_t) m.T_max * (size_t) (N / 32) * 36, (size_t) m.T_max * (size_t) (N / 64) * 80));
             pp->i8_rec = (uint8_t*) take(strata::prefill::i8grp::kRecBytes);
         }
         pp->GU_g = (float*) take((size_t) Gr * kFF2 * 4);
@@ -6328,9 +6328,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // src_dev, the groups' relative bounds MMQ's own, H into H, the down rows into Dm at the group's rows (the combine is MMQ's).
                         // The staging is the resident groups' (STAGE_GRP slots held until the group's launch).  Not (in a build with MMQ) with a layer the CPU share took experts of (share_own_rule.hpp), nor with a peer,
                         // STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4 tails, Hadamard-folded or nibble layers.
-                        const bool fz_staged = !stream_all && strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && lay.native && !fused_l && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) &&
-                                               on_peer.empty() && !m.pp && m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || fused::native_supported(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
-                                               !(m.cache && mmq_plan().direct[(size_t) l]) && staged_group_gather() && staged_group_entry_on() &&
+                        static const bool pf_peer_fused_env = [] {
+                            const char* v = std::getenv("STRATA_PF_PEER_FUSED");
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                            return v == nullptr || std::atoi(v) != 0;
+#else
+                            return v != nullptr && std::atoi(v) != 0;
+#endif
+                        }();
+                        const bool fz_peer_stream = pf_peer_fused_env && m.pp != nullptr && (use_mmq || fused_only);
+                        const bool fz_staged = (((!stream_all && strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) && on_peer.empty() && !m.pp && staged_group_entry_on()) || fz_peer_stream)) &&
+                                               lay.native && !fused_l && !wmma_l && !had_gu && !had_d && share_keeps_own_kernels(rows_cpu) &&
+                                               m.group_cap == 0 && (!lay.fmt[(size_t) l].tail_off || fused::native_supported(mmq_gt, mmq_dt)) && ws::mode() == 0 &&   // (an NVFP4 tail: only where the fused kernels take the pair - they apply s_gate / s_up / s_down inside, so the entry needs no row_sd)
+                                               !(m.cache && mmq_plan().direct[(size_t) l]) && staged_group_gather() &&
                                                MMQ_GROUP <= mmq::kGatherGroupMax && MMQ_GROUP <= fused::kMaxBatch &&
 #if STRATA_EXPERT_NIBBLE_BUILT
                                                !nib_l.on &&
@@ -6428,7 +6438,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (fz_fp4) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
                             else fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
                         }
-                        if (i8_l) {   // the layer's T tokens as q8_1 rows, once (the grouped kernels' activations)
+                        const bool peer_i8_only = fz_staged && !i8_l && pre_peer_i8 && !order_peer.empty() && !wmma_l;
+                        const bool peer_fused_plan = peer_i8_only && m.pp && m.pp->p2p && m.pp->compact && m.pp->GU_g != nullptr && fused::native_supported(mmq_gt, mmq_dt);
+                        if (peer_i8_only) {
+                            const auto& f = lay.fmt[(size_t) l];
+                            i8_L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                        }
+                        if (i8_l || (peer_i8_only && !peer_fused_plan)) {   // the layer's T tokens as q8_1 rows, once (the grouped kernels' activations)
                             if (static bool said = false; !said) {
                                 said = true;
                                 if (strata::kernels::native_expert_i8_by_default()) {
@@ -6594,7 +6610,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (had_gu) strata::kernels::hadamard_rows_f16(m.Xs, T * K, N, had_block, had_sx, m.cs);
                         }
                         // multi-GPU: the peer's share, enqueued before the primary's own experts so both cards work at once
-                        const bool peer_i8 = i8_l && !wmma_l && m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr;
+                        const bool peer_i8 = (i8_l || peer_i8_only) && !wmma_l && m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr;
                         peer_now = (use_mmq || peer_i8) && !order_peer.empty();
                         if (peer_now) {
                             PeerPrefill& P = *m.pp;
@@ -6621,7 +6637,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             cudaStreamWaitEvent(ps, P.ev_in, 0);
                             if (P.out_pending) { cudaStreamWaitEvent(ps, P.ev_done, 0); P.out_pending = false; }
                             pe.mark(kPeMoeIn, ps);
-                            if (peer_i8) {
+                            const bool peer_fused = peer_fused_plan && peer_i8;
+                            if (peer_fused) {
+                                cudaMemcpyPeerAsync(P.fr_xq, P.dev, m.Xq, prevd, (size_t) T * (size_t) (N / 64) * 80, ps);
+                            } else if (peer_i8) {
                                 if (P.p2p) {
                                     cudaMemcpyPeerAsync(P.fr_xq, P.dev, m.fr_xq, prevd, (size_t) T * (size_t) (N / 32) * 36, ps);
                                 } else {
@@ -6804,7 +6823,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     }
                                     const int b = (int) (g2 & 1);
                                     if (P.dm_live[b]) cudaStreamWaitEvent(ps, P.ev_dm[b], 0);   // its last rows have left
-                                    if (peer_i8) {
+                                    if (peer_fused) {
+                                        void* p_scr = (void*) P.GU_g;
+                                        void* p_ha = (void*) ((uint8_t*) P.GU_g + (256u << 10));
+                                        fused::group_bounds(rel, ngx, p_scr, ps);
+                                        fused::Batch pb;
+                                        pb.e0 = 0;
+                                        pb.e1 = ngx;
+                                        for (int i = 0; i < ngx; ++i) pb.blob[i] = pblob[i];
+                                        fused::want_dm_f16(false);
+                                        const fused::NativeGeom p_geom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                        fused::experts_native(pb, p_geom, ngx, nr, p_scr, P.fr_xq, P.src + r0, p_ha, P.Dm_b[b], ps);
+                                        for (int i = 0; i < pgg_nslots; ++i)
+                                            cudaEventRecord(P.pused[(size_t) pgg_slots[i]], ps);
+                                        if (pgg_nslots > 0) p_issue_until(P.pk + (size_t) P.RP);
+                                    } else if (peer_i8) {
                                         uint8_t rec_h[strata::prefill::i8grp::kRecBytes] = {};
                                         for (int i = 0; i < ngx; ++i) {
                                             const unsigned long long ptr = (unsigned long long) (uintptr_t) pblob[i];
@@ -6991,7 +7024,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
                             return v == nullptr || std::atoi(v) != 0;
                         }();
-                        const bool group_gather = group_env && stream_all && lay.native && ((use_mmq && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
+                        const bool group_gather = group_env && stream_all && lay.native && (((use_mmq || fz_staged) && MMQ_GROUP <= mmq::kGatherGroupMax) || i8_l);
                         // The staged walk (a short prompt) groups too, resident and staged experts alike: its ring is
                         // then STAGE_GRP slots, two groups, and it stages no further ahead than the open group allows,
                         // so a group's staged slots stay unread-over until its flush (one wait on the last copy, one
@@ -7093,6 +7126,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const auto& f = lay.fmt[(size_t) l];
                             fz_geom = fused::NativeGeom{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
                         }
+                        auto fz_flush = [&](size_t j_end) {
+                            if (j_end <= fz_j0) return;
+                            if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
+                                pt.mark(kPfWaitCopy, cs);
+                                wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1]);
+                            }
+                            fz_b.e0 = (int) fz_j0;
+                            fz_b.e1 = (int) j_end;
+                            pt.mark(kPfGemmGU, cs);
+                            fused::want_dm_f16(false);
+                            // Expose FP16 layer inputs (m.mixed_h) to native_h11p_kernel (STRATA_PF_F16=2) on staged partial-cache discrete gfx11
+                            fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
+                            if (fz_fp4) fp4_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                            else fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                            fused::p1a_input(nullptr, 0);
+                            if (gg_nslots > 0) {   // the batch's staged blobs are read: one event releases their slots
+                                const int rel = gg_slots[gg_nslots - 1];
+                                cudaEventRecord(m.used[rel], m.cs);
+                                for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
+                            }
+                            gg_nslots = 0;
+                            fz_j0 = j_end;
+                        };
                         // STRATA_MMQ_DIRECT=1: a resident expert with guard room in its slot is not gathered - the
                         // group's pointer tables give MMQ each expert's own address (group position q), the others are
                         // gathered at compact positions c = 0..ns-1 of the group buffers, as before (same bytes)
@@ -7187,31 +7243,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 : "the MMQ group buffers are not the blob's [gate | up] and down");
 #endif
                             pt.mark(kPfDequant, cs);
-                            if (fz_staged) {   // P4-SMALL: the batch's experts where they are; its two products and SwiGLU at its last expert
+                            if (fz_staged) {   // P4-SMALL / peer-stream: the batch's experts where they are; its two products and SwiGLU at its last expert
                                 fz_b.blob[j - fz_j0] = blob_dev;
                                 if (slot >= 0) { gg_ents[gg_nslots] = cur_entry; gg_slots[gg_nslots++] = slot; }
                                 if (j + 1 - fz_j0 < (size_t) fused::kMaxBatch && gg_nslots < MMQ_GROUP && j + 1 < order.size()) return true;
-                                if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
-                                    pt.mark(kPfWaitCopy, cs);
-                                    wait_copied(gg_ents[gg_nslots - 1], (size_t) gg_slots[gg_nslots - 1]);
-                                }
-                                fz_b.e0 = (int) fz_j0;
-                                fz_b.e1 = (int) (j + 1);
-                                pt.mark(kPfGemmGU, cs);
-                                fused::want_dm_f16(false);
-                                // Expose FP16 layer inputs (m.mixed_h) to native_h11p_kernel (STRATA_PF_F16=2) on staged partial-cache discrete gfx11
-                                fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
-                                // the layer's tables (group_bounds, before the walk) and rows: the batch's experts are local indices of them
-                                if (fz_fp4) fp4_tc::experts(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                                else fused::experts_native(fz_b, fz_geom, (int) order.size(), T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                                fused::p1a_input(nullptr, 0);
-                                if (gg_nslots > 0) {   // the batch's staged blobs are read: one event releases their slots
-                                    const int rel = gg_slots[gg_nslots - 1];
-                                    cudaEventRecord(m.used[rel], m.cs);
-                                    for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel;
-                                }
-                                gg_nslots = 0;
-                                fz_j0 = j + 1;
+                                fz_flush(j + 1);
                                 return true;
                             }
                             if (i8_l) {   // OWN-I8: the expert joins the int8 kernels' open group; the group's products run in the flush
@@ -7521,11 +7557,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else {
                             // the streamed walk: this layer's entries [k, kend) in id order; an entry the routing did not
                             // pick only gives its slot back
+                            if (fz_staged && !order.empty()) fused::group_bounds(m.bounds_dev, (int) order.size(), m.GU, m.cs);
                             size_t k = seq_start[(size_t) l];
                             const size_t kend = seq_start[(size_t) l + 1];
+                            size_t fz_cur_j = 0;
                             auto release_to = [&](int32_t e_stop) {
                                 while (k < kend && seq[k].e < e_stop) {
-                                    if (gg_nslots > 0) flush(0);   // the open group's slots get their event first
+                                    if (gg_nslots > 0) {
+                                        if (fz_staged) fz_flush(fz_cur_j);
+                                        else flush(0);   // the open group's slots get their event first
+                                    }
                                     const int sl = (int) (k % (size_t) m.ring);
                                     cudaEventRecord(m.used[sl], m.cs);
                                     m.used_of[sl] = sl;
@@ -7534,6 +7575,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                             };
                             for (size_t j = 0; j < order.size(); ++j) {
+                                fz_cur_j = j;
                                 const int32_t e = order[j];
                                 release_to(e);
                                 if (k < kend && seq[k].e == e) {
@@ -7557,6 +7599,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (group_gather && gg_nslots == 0) give_back(consumed);
                                 }
                             }
+                            fz_cur_j = order.size();
                             release_to(m.g->n_expert);
                         }
                     }
