@@ -5908,6 +5908,12 @@ int main(int argc, char** argv) {
                 err.clear();
             }
         }
+        if (o.peer_device >= 1 && !multi_gpu && strata::core::Tp2P2p::hc_env_enabled()) {
+            if (!strata::core::Tp2P2p::prepare_hc_weights(g, wt, 0, o.peer_device, err)) {
+                std::fprintf(stderr, "strata generate: %s (continuing without HC TP=2)\n", err.c_str());
+                err.clear();
+            }
+        }
         if (o.peer_device >= 1 && !multi_gpu && strata::core::Tp2P2p::qsa_env_enabled()) {
             if (!strata::core::Tp2P2p::prepare_qsa_weights(g, wt, 0, o.peer_device, err)) {
                 std::fprintf(stderr, "strata generate: %s (continuing without QSA TP=2)\n", err.c_str());

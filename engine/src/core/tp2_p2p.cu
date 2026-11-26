@@ -6,6 +6,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/fused_gr.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -61,6 +62,19 @@ struct QsaTp2WeightStore {
     void* arena1 = nullptr;
     std::vector<QsaTp2Weights> w1;
 };
+
+struct HcTp2WeightStore {
+    bool ready = false;
+    int dev0 = 0;
+    int dev1 = -1;
+    void* arena1 = nullptr;
+    std::vector<HcTp2Weights> w1;
+};
+
+HcTp2WeightStore& hc_store() {
+    static HcTp2WeightStore s;
+    return s;
+}
 
 QsaTp2WeightStore& qsa_store() {
     static QsaTp2WeightStore s;
@@ -135,6 +149,14 @@ __global__ void tp2_push_xm_xq_signal_kernel(const uint8_t* __restrict__ src_xm,
         const uint32_t s = *local_seq + 1u;
         *local_seq = s;
         *remote_flag = s;
+    }
+}
+
+__global__ void tp2_signal_only_kernel(const uint32_t* __restrict__ local_seq,
+                                       volatile uint32_t* __restrict__ remote_flag) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *remote_flag = *local_seq;
     }
 }
 
@@ -426,6 +448,117 @@ bool Tp2P2p::shared_weights_ready() {
 
 bool Tp2P2p::qsa_weights_ready() {
     return qsa_store().ready;
+}
+
+bool Tp2P2p::hc_env_enabled() {
+#if defined(STRATA_USE_HIP)
+    if (!env_enabled()) return false;
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_TP2_HC");
+        return v != nullptr && v[0] == '1';  // opt-in: 96x P2P syncs/win exceed half-up compute gain vs single-GPU sudot4+tsum
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
+bool Tp2P2p::hc_weights_ready() {
+    return hc_store().ready;
+}
+
+void Tp2P2p::release_hc_weights() {
+#if defined(STRATA_USE_HIP)
+    auto& st = hc_store();
+    if (st.arena1) {
+        const OnDevice on1(st.dev1);
+        (void) hipFree(st.arena1);
+        st.arena1 = nullptr;
+    }
+    st.w1.clear();
+    st.ready = false;
+#endif
+}
+
+bool Tp2P2p::prepare_hc_weights(const ModelGeometry& g, const WeightTable& wt,
+                                int dev0, int dev1, std::string& err) {
+#if !defined(STRATA_USE_HIP)
+    (void) g; (void) wt; (void) dev0; (void) dev1;
+    err = "tp2_p2p hc: HIP only";
+    return false;
+#else
+    release_hc_weights();
+    if (!hc_env_enabled()) return true;
+    if (dev0 == dev1 || dev1 < 0) return true;
+    if (!g.has_hyper_connections() || g.n_embd != 2560 || g.hc != 4 || g.hc_lr != 320) return true;
+
+    int can01 = 0, can10 = 0;
+    (void) hipDeviceCanAccessPeer(&can01, dev0, dev1);
+    (void) hipDeviceCanAccessPeer(&can10, dev1, dev0);
+    if (!can01 || !can10) return true;
+
+    const int n_layers = (int) g.n_layers;
+    const int64_t N = g.n_embd;
+    const int64_t N_HALF = N / 2;
+    const int64_t HC = g.hc;
+    const size_t row_bytes = (size_t) (g.hc_lr / 32) * 34;  // 340 B
+    const size_t stream_half_bytes = (size_t) N_HALF * row_bytes;  // 435,200 B
+    const size_t per_up_bytes = (size_t) HC * stream_half_bytes;   // 1,740,800 B (~1.66 MiB)
+    const size_t stride_stream_bytes = (size_t) N * row_bytes;     // 870,400 B
+
+    std::vector<const uint8_t*> src_ptrs((size_t) n_layers * 2, nullptr);
+    const char* pfx[2] = {"hc_attn_up.weight", "hc_ffn_up.weight"};
+    for (int l = 0; l < n_layers; ++l) {
+        const LayerView v(wt, l);
+        for (int h = 0; h < 2; ++h) {
+            const WeightRef* wu = wt.find(v.name(pfx[h]));
+            if (!wu || wu->hc_q8 == nullptr) {
+                return true;  // Q8_0 HC weights not present, skip silently
+            }
+            src_ptrs[(size_t) l * 2 + (size_t) h] = static_cast<const uint8_t*>(wu->hc_q8);
+        }
+    }
+
+    const size_t total_bytes = align256(per_up_bytes) * (size_t) (n_layers * 2);
+    void* arena1 = nullptr;
+    {
+        const OnDevice on1(dev1);
+        if (hipMalloc(&arena1, total_bytes) != hipSuccess) {
+            err = "tp2_p2p hc: GPU1 arena alloc failed";
+            return false;
+        }
+    }
+
+    auto& st = hc_store();
+    st.dev0 = dev0;
+    st.dev1 = dev1;
+    st.arena1 = arena1;
+    st.w1.assign((size_t) n_layers, HcTp2Weights{});
+
+    uint8_t* base1 = static_cast<uint8_t*>(arena1);
+    size_t off = 0;
+    for (int l = 0; l < n_layers; ++l) {
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* src0 = src_ptrs[(size_t) l * 2 + (size_t) h];
+            uint8_t* dst1 = base1 + off;
+            st.w1[(size_t) l].w_up1[h] = dst1;
+            for (int64_t c = 0; c < HC; ++c) {
+                const uint8_t* s_ptr = src0 + (size_t) c * stride_stream_bytes + stream_half_bytes;
+                uint8_t* d_ptr = dst1 + (size_t) c * stream_half_bytes;
+                if (hipMemcpyPeer(d_ptr, dev1, s_ptr, dev0, stream_half_bytes) != hipSuccess) {
+                    release_hc_weights();
+                    err = "tp2_p2p hc: hipMemcpyPeer failed";
+                    return false;
+                }
+            }
+            off += align256(per_up_bytes);
+        }
+    }
+    st.ready = true;
+    std::fprintf(stderr, "strata tp2_p2p: HC hc_up 50%% mirrored: %d layers x 2 (d=%lld..%lld), %.1f MiB on dev%d (0 MiB on dev%d)\n",
+                 n_layers, (long long) N_HALF, (long long) (N - 1), (double) total_bytes / (1024.0 * 1024.0), dev1, dev0);
+    return true;
+#endif
 }
 
 void Tp2P2p::release_qsa_weights() {
@@ -1103,6 +1236,7 @@ void Tp2P2p::close() {
         f1(d1_gdn_xq_out_); f1(d1_gdn_bo_); f1(d1_commit_);
         f1(d1_sh_xm_); f1(d1_sh_gate_); f1(d1_sh_up_); f1(d1_sh_g_);
         f1(d1_sh_out_); f1(d1_sh_xq_); f1(d1_sh_xil_); f1(d1_qsa_q1_);
+        f1(d1_hc_lo_q_); f1(d1_hc_lo_d_);
         if (h1_commit_) { (void) hipHostFree(h1_commit_); h1_commit_ = nullptr; m1_commit_ = nullptr; }
     }
     {
@@ -1112,12 +1246,14 @@ void Tp2P2p::close() {
         f0(d0_part_recv_); f0(d0_mmvq_half0_); f0(d0_mmvq_recv_);
         f0(d0_gdn_state_); f0(d0_gdn_xfer_); f0(d0_sh_recv_);
         f0(d0_qfull_); f0(d0_qfull_part0_);
+        f0(d0_hc_lo_q_); f0(d0_hc_lo_d_); f0(d0_hc_rs_); f0(d0_hc_sig_);
     }
 #endif
     ops_.clear();
     gdn_active_ = false;
     shared_active_ = false;
     qsa_active_ = false;
+    hc_active_ = false;
     active_ = false;
 }
 
@@ -1415,6 +1551,74 @@ void Tp2P2p::record_qsa_q_finish_dev0(int qi, int q_type, const void* w_q0, cons
 #endif
 }
 
+bool Tp2P2p::init_hc(const ModelGeometry& g, int max_t, std::string& err) {
+#if !defined(STRATA_USE_HIP)
+    (void) g; (void) max_t;
+    err = "tp2_p2p hc: HIP only";
+    return false;
+#else
+    if (!active_ || !hc_env_enabled() || !hc_weights_ready()) return false;
+    if (hc_active_) return true;
+    hc_streams_ = (int) g.hc;
+    hc_lr_ = (int) g.hc_lr;
+    const size_t lo_q_bytes = (size_t) max_t * (size_t) hc_lr_;
+    const size_t lo_d_bytes = (size_t) max_t * (size_t) (hc_lr_ / 32) * sizeof(float);
+    const size_t rs_bytes   = (size_t) max_t * (size_t) hc_streams_ * sizeof(float);
+    const size_t sig_bytes  = (size_t) max_t * (size_t) hc_streams_ * (size_t) (n_embd_ / 2) * sizeof(uint16_t);
+    {
+        const OnDevice on0(dev0_);
+        if (hipMalloc((void**) &d0_hc_lo_q_, lo_q_bytes) != hipSuccess ||
+            hipMalloc((void**) &d0_hc_lo_d_, lo_d_bytes) != hipSuccess ||
+            hipMalloc((void**) &d0_hc_rs_, rs_bytes) != hipSuccess ||
+            hipExtMallocWithFlags((void**) &d0_hc_sig_, sig_bytes, hipDeviceMallocUncached) != hipSuccess) {
+            err = "tp2_p2p hc: GPU0 buffer alloc failed";
+            return false;
+        }
+    }
+    {
+        const OnDevice on1(dev1_);
+        if (hipExtMallocWithFlags((void**) &d1_hc_lo_q_, lo_q_bytes, hipDeviceMallocUncached) != hipSuccess ||
+            hipExtMallocWithFlags((void**) &d1_hc_lo_d_, lo_d_bytes, hipDeviceMallocUncached) != hipSuccess) {
+            err = "tp2_p2p hc: GPU1 buffer alloc failed";
+            return false;
+        }
+    }
+    hc_active_ = true;
+    std::fprintf(stderr, "strata tp2_p2p: HC 48x2-layer hc_up 50/50 TP=2 active (d=0..%d GPU0 + d=%d..%d GPU1)\n",
+                 n_embd_ / 2 - 1, n_embd_ / 2, n_embd_ - 1);
+    return true;
+#endif
+}
+
+bool Tp2P2p::record_hc_dev0(int layer, int half, const void* fa_ptr, int n_tok, float* xn_scratch, cudaStream_t s0) {
+#if defined(STRATA_USE_HIP)
+    const auto* fa = static_cast<const strata::kernels::FusedGrArgs*>(fa_ptr);
+    // 1. Down projection on GPU0 (existing fastest kernel)
+    strata::kernels::fused_gr_q8_down_only(fa, n_tok, xn_scratch, s0);
+    // 2. Single-CTA lo reduction + Q8 quantization + coalesced P2P push to GPU1 + signal
+    strata::kernels::fused_gr_q8_reduce_lo_p2p(
+        fa, n_tok, xn_scratch,
+        d0_hc_lo_q_, d0_hc_lo_d_, d0_hc_rs_,
+        d1_hc_lo_q_, d1_hc_lo_d_,
+        d0_seq_, d1_flag_, s0);
+    Op op;
+    op.kind = OpKind::HcUp;
+    op.layer_idx = layer;
+    op.gdn_idx = half;
+    op.ncols = n_tok;
+    ops_.push_back(op);
+    // 3. GPU0 computes half0 (d=0..N/2-1) in parallel with GPU1 computing half1 (d=N/2..N-1)
+    strata::kernels::fused_gr_q8_up_half0(fa, n_tok, d0_hc_lo_q_, d0_hc_lo_d_, d0_hc_rs_, s0);
+    // 4. Wait for GPU1 FP16 sigmoid(W_up_half1 @ lo) and apply R_out + mixed + q8_mixed on GPU0
+    tp2_wait_flag_kernel<false><<<1, 1, 0, s0>>>(d0_seq_, d0_flag_);
+    strata::kernels::fused_gr_q8_up_finish_half1(fa, n_tok, d0_hc_sig_, d0_hc_rs_, s0);
+    return fa[0].q8_mixed != nullptr;
+#else
+    (void) layer; (void) half; (void) fa_ptr; (void) n_tok; (void) xn_scratch; (void) s0;
+    return false;
+#endif
+}
+
 bool Tp2P2p::sync_gdn_from_ss(const float* ss_gdn_state_dev0, cudaStream_t s0, std::string& err) {
 #if !defined(STRATA_USE_HIP)
     (void) ss_gdn_state_dev0; (void) s0; (void) err;
@@ -1679,6 +1883,11 @@ bool Tp2P2p::capture_peer_graph(cudaGraphExec_t& out_exec, std::string& err) {
                     reinterpret_cast<const uint8_t*>(d1_sh_out_),
                     reinterpret_cast<uint8_t*>(d0_sh_recv_),
                     out_bytes, d1_seq_, d0_flag_);
+            } else if (op.kind == OpKind::HcUp) {
+                const uint8_t* w_up1 = hc_store().w1[(size_t) op.layer_idx].w_up1[op.gdn_idx];
+                strata::kernels::fused_gr_q8_up_peer1(
+                    w_up1, op.ncols, d1_hc_lo_q_, d1_hc_lo_d_, d0_hc_sig_, stream1_);
+                tp2_signal_only_kernel<<<1, 1, 0, stream1_>>>(d1_seq_, d0_flag_);
             } else if (op.kind == OpKind::QsaQProj) {
                 const QsaTp2Weights& qw = qsa_store().w1[(size_t) op.layer_idx];
                 strata::kernels::native_mmvq(qw.q_type, qw.w_q1, d1_xq_, d1_qsa_q1_,

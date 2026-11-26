@@ -102,4 +102,19 @@ int fused_gr_variant();
 void fused_gr_persist_init();
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream);
 
+
+// RDNA4 2GPU P2P TP=2 Hyper-Connection helpers (split hc_up 50/50 across dev0 and dev1)
+void fused_gr_q8_down_only(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream);
+void fused_gr_q8_reduce_lo_p2p(const FusedGrArgs* a, int n_tok, const float* xn_scratch,
+                               int8_t* d0_lo_q, float* d0_lo_d, float* d0_rs,
+                               int8_t* d1_lo_q, float* d1_lo_d,
+                               uint32_t* d0_seq, volatile uint32_t* d1_flag, void* stream);
+void fused_gr_q8_up_half0(const FusedGrArgs* a, int n_tok,
+                          const int8_t* d0_lo_q, const float* d0_lo_d, const float* d0_rs, void* stream);
+void fused_gr_q8_up_peer1(const uint8_t* q8_up_half1, int n_tok,
+                          const int8_t* d1_lo_q, const float* d1_lo_d,
+                          uint16_t* dst_sig_fp16, void* stream);
+void fused_gr_q8_up_finish_half1(const FusedGrArgs* a, int n_tok,
+                                 const uint16_t* sig_fp16, const float* d0_rs, void* stream);
+
 }  // namespace strata::kernels

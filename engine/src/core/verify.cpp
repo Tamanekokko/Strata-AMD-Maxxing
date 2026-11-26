@@ -1250,6 +1250,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                     std::fprintf(stderr, "strata verify: tp2_p2p shared disabled (%s)\n", sh_err.c_str());
                 }
             }
+            if (Tp2P2p::hc_env_enabled() && Tp2P2p::hc_weights_ready()) {
+                std::string hc_err;
+                if (!tp2_.init_hc(g, (int) T, hc_err)) {
+                    std::fprintf(stderr, "strata verify: tp2_p2p hc disabled (%s)\n", hc_err.c_str());
+                }
+            }
             if (Tp2P2p::qsa_env_enabled() && Tp2P2p::qsa_weights_ready()) {
                 std::string qsa_err;
                 if (!tp2_.init_qsa(g, (int) T, qsa_err)) {
@@ -1841,6 +1847,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
                 }
+            }
+            if (tp2_.hc_active() && !batch_rec_ && wd[half]->hc_q8 != nullptr && wu[half]->hc_q8 != nullptr && n <= max_t_) {
+                return tp2_.record_hc_dev0((int) l, half, fa, n, xn_ + (size_t) tb * HC * N, cs);
             }
             if (strata::kernels::fused_gr_read_persist(fa, n, cs)) return false;   // STRATA_HC_PERSIST=1; q8_mixed is never set there
             return fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,

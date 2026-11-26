@@ -12,6 +12,11 @@ struct ModelGeometry;
 class WeightTable;
 
 /// Per-layer QSA attn_q second-part weights (75% rows) mirrored on GPU1 for asymmetric overlap.
+/// Per-layer Hyper-Connection hc_up second-half weights (d = N/2..N-1) mirrored on GPU1 for TP=2.
+struct HcTp2Weights {
+    const uint8_t* w_up1[2] = {nullptr, nullptr};  // [half=0: attn, 1: ffn], layout [HC][N/2][LR/32 * 34]
+};
+
 struct QsaTp2Weights {
     int q_type = -1;
     const void* w_q1 = nullptr;   // rows [q_out0 .. q_total) on GPU1
@@ -57,6 +62,7 @@ public:
         GdnLayer,       // Whole GDN layer shard: qkv + conv_ab + gate + rec + out-proj on GPU1 + P2P partial sum
         SharedExpert,   // Whole Shared Expert on GPU1 overlapped with GPU0 MoE experts + P2P store to d0_sh_recv_
         QsaQProj,       // QSA attn_q 75% shard on GPU1 overlapped with GPU0 K/V + indexer + 25% attn_q
+        HcUp,           // Hyper-Connection hc_up 50% shard on GPU1 overlapped with GPU0 half0
     };
 
     struct Op {
@@ -86,6 +92,7 @@ public:
     static bool gdn_env_enabled();
     static bool shared_env_enabled();
     static bool qsa_env_enabled();
+    static bool hc_env_enabled();
     static bool mtp_env_enabled();
 
     /// Prepare sharded GDN weights on GPU0 and GPU1 (call before expert_cache auto sizing).
@@ -106,16 +113,24 @@ public:
     static void release_qsa_weights();
     static bool qsa_weights_ready();
 
+    /// Mirror HC hc_up second-half (d = N/2..N-1, 48x2 layers, ~159 MiB) to GPU1 (0 MiB on GPU0).
+    static bool prepare_hc_weights(const ModelGeometry& g, const WeightTable& wt,
+                                   int dev0, int dev1, std::string& err);
+    static void release_hc_weights();
+    static bool hc_weights_ready();
+
     bool init(int dev0, int dev1, int64_t n_embd, int64_t n_vocab, int64_t n_out0, int64_t n_out1, int max_t, std::string& err);
     bool init_gdn(const ModelGeometry& g, int max_t, std::string& err);
     bool init_shared(const ModelGeometry& g, int max_t, std::string& err);
     bool init_qsa(const ModelGeometry& g, int max_t, std::string& err);
+    bool init_hc(const ModelGeometry& g, int max_t, std::string& err);
     void close();
 
     bool active() const { return active_; }
     bool gdn_active() const { return active_ && gdn_active_; }
     bool shared_active() const { return active_ && shared_active_; }
     bool qsa_active() const { return active_ && qsa_active_; }
+    bool hc_active() const { return active_ && hc_active_; }
     int dev0() const { return dev0_; }
     int dev1() const { return dev1_; }
 
@@ -156,6 +171,8 @@ public:
     void record_qsa_q_launch_dev0(int qi, const void* xq_dev0, int n_tok, cudaStream_t s0);
     void record_qsa_q_finish_dev0(int qi, int q_type, const void* w_q0, const void* xq_dev0, int n_tok, cudaStream_t s0);
 
+    bool record_hc_dev0(int layer, int half, const void* fa_ptr, int n_tok, float* xn_scratch, cudaStream_t s0);
+
     bool sync_gdn_from_ss(const float* ss_gdn_state_dev0, cudaStream_t s0, std::string& err);
     bool sync_gdn_to_ss(float* ss_gdn_state_dev0, cudaStream_t s0, std::string& err);
 
@@ -172,6 +189,9 @@ private:
     bool gdn_active_ = false;
     bool shared_active_ = false;
     bool qsa_active_ = false;
+    bool hc_active_ = false;
+    int hc_streams_ = 0;
+    int hc_lr_ = 0;
     int sh_n_ff_ = 0;
     int qsa_q_out0_ = 0;
     int qsa_q_out1_ = 0;
@@ -208,6 +228,10 @@ private:
     float* d0_sh_recv_ = nullptr;       // uncached: [max_t, n_embd]
     float* d0_qfull_ = nullptr;         // uncached: [max_t, qsa_q_total]
     float* d0_qfull_part0_ = nullptr;   // cached:   [max_t, qsa_q_out0]
+    int8_t* d0_hc_lo_q_ = nullptr;      // cached:   [max_t, hc_lr]
+    float* d0_hc_lo_d_ = nullptr;       // cached:   [max_t, hc_lr/32]
+    float* d0_hc_rs_ = nullptr;         // cached:   [max_t, hc]
+    uint16_t* d0_hc_sig_ = nullptr;     // uncached: [max_t, hc, n_embd/2] FP16
 
     // GPU1 allocations
     uint32_t* d1_seq_ = nullptr;
@@ -240,6 +264,8 @@ private:
     uint8_t* d1_sh_xil_ = nullptr;      // cached:   [max_t, (n_embd/32)*36]
     // GPU1 QSA attn_q buffer
     float* d1_qsa_q1_ = nullptr;        // cached:   [max_t, qsa_q_out1]
+    int8_t* d1_hc_lo_q_ = nullptr;      // uncached: [max_t, hc_lr]
+    float* d1_hc_lo_d_ = nullptr;       // uncached: [max_t, hc_lr/32]
 
     std::vector<Op> ops_;
 };
