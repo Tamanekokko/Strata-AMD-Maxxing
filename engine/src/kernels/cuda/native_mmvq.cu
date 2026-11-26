@@ -59,6 +59,8 @@ namespace strata::kernels {
 bool rdna_q6k_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_gdn_shard0_mmvq(int type, int mode, const void* w, const void* xq, float* y,
+                          int n_in, int n_out, int chunk_sz, int ncols, void* stream);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
 namespace {
@@ -1360,6 +1362,136 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 //   sm_120 (RTX 5090, BW-6a, STRATA_Q80_ROWS1=1, opt-in): every shape the one-row kernel exists for (n_in / 32 >= 4 blocks per
 //     iteration); the gains are in the 2-6 column table of q8_gemv_bench (phaseA-tests/bw/RESULTS-BW-C.md).
 // Other cards keep two rows until measured (STRATA_NO_MMVQ_ROWS2=1 forces one row everywhere; =0 keeps two everywhere).
+
+// Zero-copy GDN TP=2 shard0 kernel:
+//   MODE=0 (row-sharded): full weight has 2*n_out rows in alternating chunks of chunk_sz rows; reads even chunks.
+//   MODE=1 (col-sharded): full weight has 2*n_in cols in alternating chunks of chunk_sz elems; reads even chunks.
+template<typename F, int NCOLS, int NW, int ROWS, bool TS, int MODE>
+__launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
+__global__ void native_mmvq_gdn_shard0_kernel(const typename F::Block* __restrict__ w,
+                                              const Q81Block* __restrict__ x,
+                                              float* __restrict__ y,
+                                              int n_in, int n_out, int chunk_sz) {
+    constexpr int BPI = F::BPI * NW / WARPS;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    const int w_row_stride = (MODE == 1) ? (2 * blocks_per_row) : blocks_per_row;
+    const int chunk_blocks = (MODE == 1) ? (chunk_sz / F::DIV) : 1;
+    const int chunk_mask = (MODE == 1) ? (chunk_blocks - 1) : (chunk_sz - 1);
+    const int x_stride = n_in / Q8K;
+    int src_row[ROWS];
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        const int r = row0 + i;
+        if constexpr (MODE == 0) {
+            // chunk_sz is a power of 2 (e.g. 1024): (r & ~mask)*2 + (r & mask) = ((r & ~mask) << 1) | (r & mask)
+            src_row[i] = ((r & ~chunk_mask) << 1) | (r & chunk_mask);
+        } else {
+            src_row[i] = r;
+        }
+    }
+    float tmp[NCOLS][ROWS] = {};
+    const int kqs = F::kqs(tid);
+    for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
+        const int kby = kbx * F::KBY;
+        const int w_kbx = (MODE == 1)
+            ? (((kbx & ~chunk_mask) << 1) | (kbx & chunk_mask))
+            : kbx;
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+            if (row0 + i < n_out) {
+                const std::size_t block = std::size_t(src_row[i]) * w_row_stride + w_kbx;
+                const typename F::W wv = F::load(w + block, kqs);
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j)
+                    tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+            }
+        }
+    }
+    __shared__ float partial[NW - 1 > 0 ? NW - 1 : 1][NCOLS][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+    if constexpr (TS) {
+        constexpr int V = NCOLS * ROWS, P = s26ts::pow2_ceil(V);
+        float v[P];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+                for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+                v[j * ROWS + i] = tmp[j][i];
+            }
+#pragma unroll
+        for (int k = V; k < P; ++k) v[k] = 0.0f;
+        const float sum = s26ts::tsum<P>(v, int(threadIdx.x));
+        const int k = s26ts::tsum_token<P>(int(threadIdx.x));
+        const int j = k / ROWS, i = k % ROWS;
+        if (int(threadIdx.x) == s26ts::tsum_lane<P>(k) && k < V && row0 + i < n_out)
+            y[std::size_t(j) * n_out + row0 + i] = sum;
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = warp_sum(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+        }
+    }
+}
+
+template<typename F, int NCOLS, int MODE>
+void launch_gdn_shard0_n(const void* weights, const void* x_q8_1, float* y,
+                         int n_in, int n_out, int chunk_sz, cudaStream_t s) {
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const dim3 threads(WARP, WARPS);
+    constexpr int ROWS = 2;
+    const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
+    if (s26_tsum_on())
+        native_mmvq_gdn_shard0_kernel<F, NCOLS, WARPS, ROWS, true, MODE><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out, chunk_sz);
+    else
+        native_mmvq_gdn_shard0_kernel<F, NCOLS, WARPS, ROWS, false, MODE><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out, chunk_sz);
+}
+
+template<typename F, int MODE>
+void launch_gdn_shard0(const void* weights, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int chunk_sz, int ncols, void* stream) {
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (ncols > 8) {
+        const std::size_t x_col_bytes = std::size_t(n_in / Q8K) * sizeof(Q81Block);
+        const auto* xb = static_cast<const uint8_t*>(x_q8_1);
+        for (int c0 = 0; c0 < ncols; c0 += 8) {
+            int chunk = (ncols - c0 > 8) ? 8 : (ncols - c0);
+            launch_gdn_shard0<F, MODE>(weights, xb + std::size_t(c0) * x_col_bytes,
+                                       y + std::size_t(c0) * std::size_t(n_out),
+                                       n_in, n_out, chunk_sz, chunk, stream);
+        }
+        return;
+    }
+    switch (ncols) {
+        case 1: launch_gdn_shard0_n<F, 1, MODE>(weights, x_q8_1, y, n_in, n_out, chunk_sz, s); break;
+        case 2: launch_gdn_shard0_n<F, 2, MODE>(weights, x_q8_1, y, n_in, n_out, chunk_sz, s); break;
+        case 3: launch_gdn_shard0_n<F, 3, MODE>(weights, x_q8_1, y, n_in, n_out, chunk_sz, s); break;
+        case 4: launch_gdn_shard0_n<F, 4, MODE>(weights, x_q8_1, y, n_in, n_out, chunk_sz, s); break;
+        case 5: launch_gdn_shard0_n<F, 5, MODE>(weights, x_q8_1, y, n_in, n_out, chunk_sz, s); break;
+        case 6: launch_gdn_shard0_n<F, 6, MODE>(weights, x_q8_1, y, n_in, n_out, chunk_sz, s); break;
+        case 7: launch_gdn_shard0_n<F, 7, MODE>(weights, x_q8_1, y, n_in, n_out, chunk_sz, s); break;
+        case 8: launch_gdn_shard0_n<F, 8, MODE>(weights, x_q8_1, y, n_in, n_out, chunk_sz, s); break;
+        default: throw std::invalid_argument("native_mmvq_gdn_shard0: invalid ncols");
+    }
+}
+
 int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 0 = the rest; per device
     static int cls[16];   // 0 unknown, else class + 1
     int dev = 0;
@@ -3636,6 +3768,48 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }
 }
+
+bool native_mmvq_gdn_shard0_supported(int ggml_type) noexcept {
+    switch (ggml_type) {
+    case 2: case 6: case 8: case 11: case 12: case 13: case 14: case 20: case 23:
+        return true;
+    default:
+        return false;
+    }
+}
+
+template<int MODE>
+static void dispatch_gdn_shard0(int ggml_type, const void* weights_full, const void* x_q8_1, float* y,
+                                int n_in, int n_out, int chunk_sz, int ncols, void* stream) {
+    if (rdna_gdn_shard0_mmvq(ggml_type, MODE, weights_full, x_q8_1, y, n_in, n_out, chunk_sz, ncols, stream)) {
+        launch_check();
+        return;
+    }
+    switch (ggml_type) {
+    case 2:  launch_gdn_shard0<SmallTraits<Q40Block, 4>, MODE>(weights_full, x_q8_1, y, n_in, n_out, chunk_sz, ncols, stream); break;
+    case 6:  launch_gdn_shard0<SmallTraits<Q50Block, 4>, MODE>(weights_full, x_q8_1, y, n_in, n_out, chunk_sz, ncols, stream); break;
+    case 8:  launch_gdn_shard0<SmallTraits<Q80Block, 8>, MODE>(weights_full, x_q8_1, y, n_in, n_out, chunk_sz, ncols, stream); break;
+    case 20: launch_gdn_shard0<SmallTraits<IQ4NLBlock, 4>, MODE>(weights_full, x_q8_1, y, n_in, n_out, chunk_sz, ncols, stream); break;
+    case 11: launch_gdn_shard0<Q3KTraits, MODE>(weights_full, x_q8_1, y, n_in, n_out, chunk_sz, ncols, stream); break;
+    case 12: launch_gdn_shard0<Q4KTraits, MODE>(weights_full, x_q8_1, y, n_in, n_out, chunk_sz, ncols, stream); break;
+    case 13: launch_gdn_shard0<Q5KTraits, MODE>(weights_full, x_q8_1, y, n_in, n_out, chunk_sz, ncols, stream); break;
+    case 14: launch_gdn_shard0<Q6KTraits, MODE>(weights_full, x_q8_1, y, n_in, n_out, chunk_sz, ncols, stream); break;
+    case 23: launch_gdn_shard0<IQ4XSTraits, MODE>(weights_full, x_q8_1, y, n_in, n_out, chunk_sz, ncols, stream); break;
+    default: throw std::invalid_argument("unsupported native_mmvq_gdn_shard0 GGML type");
+    }
+    launch_check();
+}
+
+void native_mmvq_gdn_row_shard0(int ggml_type, const void* weights_full, const void* x_q8_1, float* y,
+                                int n_in, int n_out_half, int chunk_rows, int ncols, void* stream) {
+    dispatch_gdn_shard0<0>(ggml_type, weights_full, x_q8_1, y, n_in, n_out_half, chunk_rows, ncols, stream);
+}
+
+void native_mmvq_gdn_col_shard0(int ggml_type, const void* weights_full, const void* x_q8_1, float* y,
+                                int n_in_half, int n_out, int chunk_in, int ncols, void* stream) {
+    dispatch_gdn_shard0<1>(ggml_type, weights_full, x_q8_1, y, n_in_half, n_out, chunk_in, ncols, stream);
+}
+
 
 #if !defined(__HIPCC__)
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) {

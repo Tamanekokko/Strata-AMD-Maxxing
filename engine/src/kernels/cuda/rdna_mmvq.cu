@@ -27,6 +27,8 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_gdn_shard0_mmvq(int type, int mode, const void* w, const void* xq, float* y,
+                          int n_in, int n_out, int chunk_sz, int ncols, void* stream);
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
@@ -452,6 +454,208 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
     return true;
 }
 
+namespace {
+
+template <int NC, int MODE, int UNR = (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
+__global__ void __launch_bounds__(256) rdna_q6k_gdn_shard0_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
+                                                                  float* __restrict__ y, int n_in, int n_out, int chunk_sz) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const int nsb = n_in / QK, xs = n_in / 32;
+    const int n = lane >> 4, qd = (lane >> 2) & 3, l = (lane & 3) * 8;
+    const int ql_off = n * 64 + (qd & 1) * 32 + l;
+    const int qh_off = 128 + n * 32 + l;
+    const int sc_off = 192 + n * 8 + (l >> 4) + 2 * qd;
+    const int xb = n * 4 + qd, xi = l >> 2;
+    const int hs = 2 * qd, ns = (qd >= 2) ? 4 : 0;
+    const int chunk_mask = (MODE == 1) ? ((chunk_sz / QK) - 1) : (chunk_sz - 1);
+    const int src_row = (MODE == 0) ? (((row & ~chunk_mask) << 1) | (row & chunk_mask)) : row;
+    const int row_nsb = (MODE == 1) ? (2 * nsb) : nsb;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    const uint8_t* wr = w + (size_t) src_row * row_nsb * BB_Q6K;
+#pragma unroll UNR
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int w_sb = (MODE == 1) ? (((sb & ~chunk_mask) << 1) | (sb & chunk_mask)) : sb;
+        const uint8_t* b = wr + (size_t) w_sb * BB_Q6K;
+        const uint32_t l0 = ld32u(b + ql_off), l1 = ld32u(b + ql_off + 4);
+        const uint32_t h0 = ld32u(b + qh_off), h1 = ld32u(b + qh_off + 4);
+        const int sc = (int) (int8_t) b[sc_off];
+        const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
+        const uint32_t lo0 = (l0 >> ns) & 0x0f0f0f0fu, lo1 = (l1 >> ns) & 0x0f0f0f0fu;
+        const uint32_t hi0 = ((h0 >> hs) & 0x03030303u) << 4, hi1 = ((h1 >> hs) & 0x03030303u) << 4;
+        const int w0 = (int) ((((lo0 | hi0) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const int w1 = (int) ((((lo1 | hi1) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        const float ds = d * (float) sc;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81* xb8 = x + (size_t) c * xs + sb * 8 + xb;
+            const int* q = reinterpret_cast<const int*>(xb8->qs) + xi;
+            int s = dot4_s8(w0, q[0], 0);
+            s = dot4_s8(w1, q[1], s);
+            acc[c] = fmaf(ds * __low2float(xb8->ds), (float) s, acc[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = wsum32(acc[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
+}
+
+template <int FMT, int NC, int MODE, int UNR = (FMT == 21 ? 2 : (NC <= 2 ? 5 : NC <= 4 ? 3 : 2))>
+__global__ void __launch_bounds__(256) rdna_kq_gdn_shard0_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
+                                                                 float* __restrict__ y, int n_in, int n_out, int chunk_sz) {
+    constexpr int BB_ = KFmt<FMT>::B;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    __shared__ uint32_t s_grid[FMT == 21 ? 512 : 1];
+    if constexpr (FMT == 21) {
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) s_grid[i] = iq3s_grid[i];
+        __syncthreads();
+    }
+    if (row >= n_out) return;
+    const int nsb = n_in / QK, xs = n_in / 32;
+    const int j = lane >> 2, l0 = (lane & 3) * 8;
+    const int chunk_mask = (MODE == 1) ? ((chunk_sz / QK) - 1) : (chunk_sz - 1);
+    const int src_row = (MODE == 0) ? (((row & ~chunk_mask) << 1) | (row & chunk_mask)) : row;
+    const int row_nsb = (MODE == 1) ? (2 * nsb) : nsb;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    const uint8_t* wr = w + (size_t) src_row * row_nsb * BB_;
+#pragma unroll UNR
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int w_sb = (MODE == 1) ? (((sb & ~chunk_mask) << 1) | (sb & chunk_mask)) : sb;
+        const uint8_t* b = wr + (size_t) w_sb * BB_;
+        int w0, w1;
+        float f1, f2 = 0.0f;
+        if constexpr (FMT == 21) {
+            const int l = lane & 3;
+            const uint8_t* qs = b + 2 + 8 * j + 2 * l;
+            const int qh = b[66 + j];
+            const uint32_t sg = b[74 + 4 * j + l];
+            const uint32_t g1 = s_grid[qs[0] | ((qh << (8 - 2 * l)) & 0x100)];
+            const uint32_t g2 = s_grid[qs[1] | ((qh << (7 - 2 * l)) & 0x100)];
+            w0 = neg_by_signbits4(g1, sg & 0x0Fu);
+            w1 = neg_by_signbits4(g2, (sg >> 4) & 0x0Fu);
+            const int sc = (b[106 + j / 2] >> (4 * (j & 1))) & 0x0f;
+            f1 = __half2float(*reinterpret_cast<const __half*>(b)) * (float) (1 + 2 * sc);
+        } else if constexpr (FMT == 23) {
+            const int hl = l0 >= 16 ? 4 : 0;
+            const uint32_t q0 = ld32u(b + 8 + 16 * j + (l0 & 15)), q1 = ld32u(b + 8 + 16 * j + (l0 & 15) + 4);
+            w0 = (int) iq4_lut4((q0 >> hl) & 0x0f0f0f0fu);
+            w1 = (int) iq4_lut4((q1 >> hl) & 0x0f0f0f0fu);
+            const uint16_t sh = *reinterpret_cast<const uint16_t*>(b + 2);
+            const int ls = ((b[4 + j / 2] >> (4 * (j & 1))) & 0xf) | (((sh >> (2 * j)) & 3) << 4);
+            f1 = __half2float(*reinterpret_cast<const __half*>(b)) * (float) (ls - 32);
+        } else {
+            const int qo = (FMT == 12 ? 16 : 48) + (j >> 1) * 32 + l0, ns = 4 * (j & 1);
+            uint32_t v0 = (ld32u(b + qo) >> ns) & 0x0f0f0f0fu, v1 = (ld32u(b + qo + 4) >> ns) & 0x0f0f0f0fu;
+            if constexpr (FMT == 13) {
+                v0 |= ((ld32u(b + 16 + l0) >> j) & 0x01010101u) << 4;
+                v1 |= ((ld32u(b + 16 + l0 + 4) >> j) & 0x01010101u) << 4;
+            }
+            w0 = (int) v0;
+            w1 = (int) v1;
+            const uint32_t s0 = ld32u(b + 4), s1 = ld32u(b + 8), s2 = ld32u(b + 12);
+            auto sb8 = [&](int k) -> int {
+                const uint32_t wd = k < 4 ? s0 : (k < 8 ? s1 : s2);
+                return (int) ((wd >> (8 * (k & 3))) & 0xffu);
+            };
+            int sc, m;
+            if (j < 4) { sc = sb8(j) & 63; m = sb8(j + 4) & 63; }
+            else { sc = (sb8(j + 4) & 0xF) | ((sb8(j - 4) >> 6) << 4); m = (sb8(j + 4) >> 4) | ((sb8(j) >> 6) << 4); }
+            const float2 dm = __half22float2(*reinterpret_cast<const half2*>(b));
+            f1 = dm.x * (float) sc;
+            f2 = dm.y * (float) m;
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81* xb8 = x + (size_t) c * xs + sb * 8 + j;
+            const int* q = reinterpret_cast<const int*>(xb8->qs) + (l0 >> 2);
+            const float d8 = __low2float(xb8->ds);
+            const int s1 = dot2(w0, w1, q, 0);
+            if constexpr (FMT == 23 || FMT == 21) {
+                acc[c] = fmaf(d8 * f1, (float) s1, acc[c]);
+            } else {
+                const int s2 = dot2(0x01010101, 0x01010101, q, 0);
+                acc[c] = fmaf(d8, f1 * (float) s1 - f2 * (float) s2, acc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = wsum32(acc[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
+}
+
+template <int MODE>
+void rdna_q6k_gdn_shard0_launch(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int chunk_sz, int nc, cudaStream_t s) {
+    const unsigned blocks = (unsigned) ((n_out + 7) / 8);
+    switch (nc) {
+        case 1: rdna_q6k_gdn_shard0_kernel<1, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 2: rdna_q6k_gdn_shard0_kernel<2, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 3: rdna_q6k_gdn_shard0_kernel<3, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 4: rdna_q6k_gdn_shard0_kernel<4, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 5: rdna_q6k_gdn_shard0_kernel<5, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 6: rdna_q6k_gdn_shard0_kernel<6, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 7: rdna_q6k_gdn_shard0_kernel<7, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        default: rdna_q6k_gdn_shard0_kernel<8, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+    }
+}
+
+template <int FMT, int MODE>
+void rdna_kq_gdn_shard0_launch(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int chunk_sz, int nc, cudaStream_t s) {
+    const unsigned blocks = (unsigned) ((n_out + 7) / 8);
+    switch (nc) {
+        case 1: rdna_kq_gdn_shard0_kernel<FMT, 1, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 2: rdna_kq_gdn_shard0_kernel<FMT, 2, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 3: rdna_kq_gdn_shard0_kernel<FMT, 3, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 4: rdna_kq_gdn_shard0_kernel<FMT, 4, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 5: rdna_kq_gdn_shard0_kernel<FMT, 5, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 6: rdna_kq_gdn_shard0_kernel<FMT, 6, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        case 7: rdna_kq_gdn_shard0_kernel<FMT, 7, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+        default: rdna_kq_gdn_shard0_kernel<FMT, 8, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
+    }
+}
+
+}  // namespace
+
+bool rdna_gdn_shard0_mmvq(int type, int mode, const void* w, const void* xq, float* y,
+                          int n_in, int n_out, int chunk_sz, int ncols, void* stream) {
+    if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    if (mode == 1 && (chunk_sz % QK) != 0) return false;
+    const auto* wb = static_cast<const uint8_t*>(w);
+    const auto* x = static_cast<const Q81*>(xq);
+    cudaStream_t s = (cudaStream_t) stream;
+    const int xs = n_in / 32;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
+        const Q81* xc = x + (size_t) c0 * xs;
+        float* yc = y + (size_t) c0 * n_out;
+        if (type == 14) {
+            if (mode == 0) rdna_q6k_gdn_shard0_launch<0>(wb, xc, yc, n_in, n_out, chunk_sz, nc, s);
+            else           rdna_q6k_gdn_shard0_launch<1>(wb, xc, yc, n_in, n_out, chunk_sz, nc, s);
+        } else if (type == 12) {
+            if (mode == 0) rdna_kq_gdn_shard0_launch<12, 0>(wb, xc, yc, n_in, n_out, chunk_sz, nc, s);
+            else           rdna_kq_gdn_shard0_launch<12, 1>(wb, xc, yc, n_in, n_out, chunk_sz, nc, s);
+        } else if (type == 13) {
+            if (mode == 0) rdna_kq_gdn_shard0_launch<13, 0>(wb, xc, yc, n_in, n_out, chunk_sz, nc, s);
+            else           rdna_kq_gdn_shard0_launch<13, 1>(wb, xc, yc, n_in, n_out, chunk_sz, nc, s);
+        } else if (type == 23) {
+            if (mode == 0) rdna_kq_gdn_shard0_launch<23, 0>(wb, xc, yc, n_in, n_out, chunk_sz, nc, s);
+            else           rdna_kq_gdn_shard0_launch<23, 1>(wb, xc, yc, n_in, n_out, chunk_sz, nc, s);
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (!rdna_q6k_enabled() || !arch_is_gfx11_wmma()) return false;
     static const bool wmma_dec_off = [] {
@@ -474,6 +678,7 @@ bool rdna_q6k_mmvq2(const void*, const void*, float*, int, int, int, void*, cons
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_gdn_shard0_mmvq(int, int, const void*, const void*, float*, int, int, int, int, void*) { return false; }
 
 #endif
 

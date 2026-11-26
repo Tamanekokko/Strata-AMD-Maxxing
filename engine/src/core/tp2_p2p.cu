@@ -393,6 +393,19 @@ bool Tp2P2p::gdn_weights_ready() {
     return gdn_store().ready;
 }
 
+bool Tp2P2p::mtp_env_enabled() {
+#if defined(STRATA_USE_HIP)
+    if (!env_enabled()) return false;
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_TP2_MTP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+
 bool Tp2P2p::qsa_env_enabled() {
 #if defined(STRATA_USE_HIP)
     if (!env_enabled()) return false;
@@ -445,14 +458,26 @@ bool Tp2P2p::prepare_qsa_weights(const ModelGeometry& g, const WeightTable& wt,
         err = "tp2_p2p qsa: invalid q_total split";
         return false;
     }
+    const int o_total = (int) g.n_embd;
+    const int o_out0 = (o_total / 2) & ~31;
+    const int o_out1 = o_total - o_out0;
+    const bool mirror_o = [] {
+        const char* v = std::getenv("STRATA_TP2_QSA_O");
+        return v == nullptr || v[0] != '0';
+    }();
     struct LayerSrc {
         const WeightRef* wq;
         uint64_t src_off;
         uint64_t bytes1;
         uint64_t dst_off;
+        const WeightRef* wo;
+        uint64_t o_src_off;
+        uint64_t o_bytes1;
+        uint64_t o_dst_off;
     };
     std::vector<LayerSrc> layers;
     uint64_t total = 0;
+    uint64_t total_o = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (!is_qsa(g, l)) continue;
         const LayerView v(wt, l);
@@ -468,8 +493,24 @@ bool Tp2P2p::prepare_qsa_weights(const ModelGeometry& g, const WeightTable& wt,
         }
         total = align256(total);
         const uint64_t b1 = (uint64_t) q_out1 * row_b;
-        layers.push_back({wq, (uint64_t) q_out0 * row_b, b1, total});
+        LayerSrc ls{wq, (uint64_t) q_out0 * row_b, b1, total, nullptr, 0, 0, 0};
         total += b1;
+        if (mirror_o) {
+            const WeightRef* wo = wt.find(v.name("attn_output.weight"));
+            if (wo && wo->native_data && wo->native_bytes > 0) {
+                const uint64_t o_row_b = wo->native_bytes / (uint64_t) o_total;
+                if (o_row_b * (uint64_t) o_total == wo->native_bytes && o_out0 > 0 && o_out1 > 0) {
+                    total = align256(total);
+                    ls.wo = wo;
+                    ls.o_src_off = (uint64_t) o_out0 * o_row_b;
+                    ls.o_bytes1 = (uint64_t) o_out1 * o_row_b;
+                    ls.o_dst_off = total;
+                    total += ls.o_bytes1;
+                    total_o += ls.o_bytes1;
+                }
+            }
+        }
+        layers.push_back(ls);
     }
     if (layers.empty()) return true;
     void* arena1 = nullptr;
@@ -509,6 +550,31 @@ bool Tp2P2p::prepare_qsa_weights(const ModelGeometry& g, const WeightTable& wt,
         w1[qi].q_out0  = q_out0;
         w1[qi].q_out1  = q_out1;
         w1[qi].q_total = q_total;
+        if (ls.wo != nullptr) {
+            if (staging.size() < ls.o_bytes1) staging.resize(ls.o_bytes1);
+            {
+                const OnDevice on0(dev0);
+                if (hipMemcpy(staging.data(), static_cast<const uint8_t*>(ls.wo->native_data) + ls.o_src_off,
+                              ls.o_bytes1, hipMemcpyDeviceToHost) != hipSuccess) {
+                    const OnDevice on1(dev1);
+                    (void) hipFree(arena1);
+                    err = "tp2_p2p qsa: attn_o D2H copy failed";
+                    return false;
+                }
+            }
+            {
+                const OnDevice on1(dev1);
+                if (hipMemcpy(b1_base + ls.o_dst_off, staging.data(), ls.o_bytes1, hipMemcpyHostToDevice) != hipSuccess) {
+                    (void) hipFree(arena1);
+                    err = "tp2_p2p qsa: attn_o H2D copy failed";
+                    return false;
+                }
+            }
+            auto* wo_mut = const_cast<WeightRef*>(ls.wo);
+            wo_mut->native_peer_data = b1_base + ls.o_dst_off;
+            wo_mut->native_peer_n_out0 = o_out0;
+            wo_mut->native_peer_n_out1 = o_out1;
+        }
     }
     auto& st = qsa_store();
     st.dev0 = dev0;
@@ -516,8 +582,8 @@ bool Tp2P2p::prepare_qsa_weights(const ModelGeometry& g, const WeightTable& wt,
     st.arena1 = arena1;
     st.w1 = std::move(w1);
     st.ready = true;
-    std::fprintf(stderr, "strata tp2_p2p: QSA attn_q 75%% mirrored: %zu layers (%d+%d rows), %.1f MiB on dev%d (0 MiB on dev%d)\n",
-                 st.w1.size(), q_out0, q_out1, (double) total / 1048576.0, dev1, dev0);
+    std::fprintf(stderr, "strata tp2_p2p: QSA attn_q 75%% + attn_o 50%% mirrored: %zu layers (q %d+%d, o %d+%d), %.1f MiB (o %.1f MiB) on dev%d (0 MiB on dev%d)\n",
+                 st.w1.size(), q_out0, q_out1, o_out0, o_out1, (double) total / 1048576.0, (double) total_o / 1048576.0, dev1, dev0);
     return true;
 #endif
 }
@@ -679,10 +745,13 @@ bool Tp2P2p::prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,
     struct LayerSrc {
         const WeightRef *wqkv, *wg, *wout, *wa, *wb, *wc, *wdt, *wsa, *wnm;
         uint64_t rb_qkv, rb_gate, rb_out;
-        uint64_t off_qkv, off_gate, off_out, off_wa, off_wb, off_wc, off_dt, off_sa, off_nm;
+        bool zc0 = false;
+        uint64_t off0_qkv, off0_gate, off0_out, off0_wa, off0_wb, off0_wc, off0_dt, off0_sa, off0_nm;
+        uint64_t off1_qkv, off1_gate, off1_out, off1_wa, off1_wb, off1_wc, off1_dt, off1_sa, off1_nm;
     };
     std::vector<LayerSrc> layers;
-    uint64_t total_per_gpu = 0;
+    uint64_t total_dev0 = 0;
+    uint64_t total_dev1 = 0;
 
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (is_qsa(g, l)) continue;
@@ -718,21 +787,42 @@ bool Tp2P2p::prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,
             err = "tp2_p2p gdn: unexpected quantized row stride";
             return false;
         }
-        auto take = [&](uint64_t bytes) -> uint64_t {
-            total_per_gpu = align256(total_per_gpu);
-            uint64_t o = total_per_gpu;
-            total_per_gpu += bytes;
+        ls.zc0 = strata::kernels::native_mmvq_gdn_shard0_supported(ls.wqkv->native_type) &&
+                 strata::kernels::native_mmvq_gdn_shard0_supported(ls.wg->native_type) &&
+                 strata::kernels::native_mmvq_gdn_shard0_supported(ls.wout->native_type);
+        auto take0 = [&](uint64_t bytes) -> uint64_t {
+            total_dev0 = align256(total_dev0);
+            uint64_t o = total_dev0;
+            total_dev0 += bytes;
             return o;
         };
-        ls.off_qkv  = take((uint64_t) C_h * ls.rb_qkv);
-        ls.off_gate = take((uint64_t) ZV_h * ls.rb_gate);
-        ls.off_out  = take((uint64_t) N * (ls.rb_out / 2));
-        ls.off_wa   = take((uint64_t) HV_h * (uint64_t) N * sizeof(uint16_t));
-        ls.off_wb   = take((uint64_t) HV_h * (uint64_t) N * sizeof(uint16_t));
-        ls.off_wc   = take((uint64_t) C_h * 4ull * sizeof(float));
-        ls.off_dt   = take((uint64_t) HV_h * sizeof(float));
-        ls.off_sa   = take((uint64_t) HV_h * sizeof(float));
-        ls.off_nm   = take((uint64_t) kGdnS * sizeof(float));
+        auto take1 = [&](uint64_t bytes) -> uint64_t {
+            total_dev1 = align256(total_dev1);
+            uint64_t o = total_dev1;
+            total_dev1 += bytes;
+            return o;
+        };
+        if (!ls.zc0) {
+            ls.off0_qkv  = take0((uint64_t) C_h * ls.rb_qkv);
+            ls.off0_gate = take0((uint64_t) ZV_h * ls.rb_gate);
+            ls.off0_out  = take0((uint64_t) N * (ls.rb_out / 2));
+        }
+        ls.off0_wa = take0((uint64_t) HV_h * (uint64_t) N * sizeof(uint16_t));
+        ls.off0_wb = take0((uint64_t) HV_h * (uint64_t) N * sizeof(uint16_t));
+        ls.off0_wc = take0((uint64_t) C_h * 4ull * sizeof(float));
+        ls.off0_dt = take0((uint64_t) HV_h * sizeof(float));
+        ls.off0_sa = take0((uint64_t) HV_h * sizeof(float));
+        ls.off0_nm = take0((uint64_t) kGdnS * sizeof(float));
+
+        ls.off1_qkv  = take1((uint64_t) C_h * ls.rb_qkv);
+        ls.off1_gate = take1((uint64_t) ZV_h * ls.rb_gate);
+        ls.off1_out  = take1((uint64_t) N * (ls.rb_out / 2));
+        ls.off1_wa   = take1((uint64_t) HV_h * (uint64_t) N * sizeof(uint16_t));
+        ls.off1_wb   = take1((uint64_t) HV_h * (uint64_t) N * sizeof(uint16_t));
+        ls.off1_wc   = take1((uint64_t) C_h * 4ull * sizeof(float));
+        ls.off1_dt   = take1((uint64_t) HV_h * sizeof(float));
+        ls.off1_sa   = take1((uint64_t) HV_h * sizeof(float));
+        ls.off1_nm   = take1((uint64_t) kGdnS * sizeof(float));
         layers.push_back(ls);
     }
 
@@ -742,14 +832,14 @@ bool Tp2P2p::prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,
     void* arena1 = nullptr;
     {
         const OnDevice on0(dev0);
-        if (hipMalloc(&arena0, total_per_gpu) != hipSuccess) {
+        if (hipMalloc(&arena0, total_dev0) != hipSuccess) {
             err = "tp2_p2p gdn: GPU0 weight arena alloc failed";
             return false;
         }
     }
     {
         const OnDevice on1(dev1);
-        if (hipMalloc(&arena1, total_per_gpu) != hipSuccess) {
+        if (hipMalloc(&arena1, total_dev1) != hipSuccess) {
             const OnDevice on0(dev0);
             (void) hipFree(arena0);
             err = "tp2_p2p gdn: GPU1 weight arena alloc failed";
@@ -764,15 +854,19 @@ bool Tp2P2p::prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,
         const OnDevice on0(dev0);
         return hipMemcpy(h_src.data(), dptr, nbytes, hipMemcpyDeviceToHost) == hipSuccess;
     };
-    auto upload_both = [&](uint64_t off, const void* p0, const void* p1, size_t nbytes) -> bool {
+    auto upload_one1 = [&](uint64_t off1, const void* p1, size_t nbytes) -> bool {
+        const OnDevice on1(dev1);
+        return hipMemcpy(static_cast<uint8_t*>(arena1) + off1, p1, nbytes, hipMemcpyHostToDevice) == hipSuccess;
+    };
+    auto upload_both = [&](uint64_t off0, uint64_t off1, const void* p0, const void* p1, size_t nbytes) -> bool {
         {
             const OnDevice on0(dev0);
-            if (hipMemcpy(static_cast<uint8_t*>(arena0) + off, p0, nbytes, hipMemcpyHostToDevice) != hipSuccess)
+            if (hipMemcpy(static_cast<uint8_t*>(arena0) + off0, p0, nbytes, hipMemcpyHostToDevice) != hipSuccess)
                 return false;
         }
         {
             const OnDevice on1(dev1);
-            if (hipMemcpy(static_cast<uint8_t*>(arena1) + off, p1, nbytes, hipMemcpyHostToDevice) != hipSuccess)
+            if (hipMemcpy(static_cast<uint8_t*>(arena1) + off1, p1, nbytes, hipMemcpyHostToDevice) != hipSuccess)
                 return false;
         }
         return true;
@@ -811,8 +905,13 @@ bool Tp2P2p::prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,
                                 h_src.data() + (size_t) src_row * ls.rb_qkv, (size_t) qk_h * ls.rb_qkv);
                 }
             }
-            if (!upload_both(ls.off_qkv, h_dst0.data(), h_dst1.data(), half_b))
-                return fail("tp2_p2p gdn: qkv H2D failed");
+            if (ls.zc0) {
+                if (!upload_one1(ls.off1_qkv, h_dst1.data(), half_b))
+                    return fail("tp2_p2p gdn: qkv H2D(1) failed");
+            } else {
+                if (!upload_both(ls.off0_qkv, ls.off1_qkv, h_dst0.data(), h_dst1.data(), half_b))
+                    return fail("tp2_p2p gdn: qkv H2D failed");
+            }
         }
 
         // 2. attn_gate: [ZV, N] -> [ZV/2, N] per shard
@@ -831,8 +930,13 @@ bool Tp2P2p::prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,
                                 h_src.data() + (size_t) src_row * ls.rb_gate, (size_t) qk_h * ls.rb_gate);
                 }
             }
-            if (!upload_both(ls.off_gate, h_dst0.data(), h_dst1.data(), half_b))
-                return fail("tp2_p2p gdn: gate H2D failed");
+            if (ls.zc0) {
+                if (!upload_one1(ls.off1_gate, h_dst1.data(), half_b))
+                    return fail("tp2_p2p gdn: gate H2D(1) failed");
+            } else {
+                if (!upload_both(ls.off0_gate, ls.off1_gate, h_dst0.data(), h_dst1.data(), half_b))
+                    return fail("tp2_p2p gdn: gate H2D failed");
+            }
         }
 
         // 3. ssm_out: [N, ZV] -> [N, ZV/2] per shard (row-parallel K-split along 1024-elem chunks)
@@ -853,12 +957,17 @@ bool Tp2P2p::prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,
                     std::memcpy(d1 + (size_t) grp * chunk_b, srow + (size_t) (grp * 2 + 1) * chunk_b, chunk_b);
                 }
             }
-            if (!upload_both(ls.off_out, h_dst0.data(), h_dst1.data(), half_b))
-                return fail("tp2_p2p gdn: out H2D failed");
+            if (ls.zc0) {
+                if (!upload_one1(ls.off1_out, h_dst1.data(), half_b))
+                    return fail("tp2_p2p gdn: out H2D(1) failed");
+            } else {
+                if (!upload_both(ls.off0_out, ls.off1_out, h_dst0.data(), h_dst1.data(), half_b))
+                    return fail("tp2_p2p gdn: out H2D failed");
+            }
         }
 
         // 4. ssm_alpha / ssm_beta: [HV, N] BF16 -> [HV/2, N] BF16
-        auto pack_ab = [&](const WeightRef* wr, uint64_t off) -> bool {
+        auto pack_ab = [&](const WeightRef* wr, uint64_t off0, uint64_t off1) -> bool {
             const size_t rb = (size_t) N * sizeof(uint16_t);
             const size_t full_b = (size_t) HV * rb;
             const size_t half_b = (size_t) HV_h * rb;
@@ -873,9 +982,9 @@ bool Tp2P2p::prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,
                     std::memcpy(dst + (size_t) dst_h * rb, h_src.data() + (size_t) src_h * rb, (size_t) HK_h * rb);
                 }
             }
-            return upload_both(off, h_dst0.data(), h_dst1.data(), half_b);
+            return upload_both(off0, off1, h_dst0.data(), h_dst1.data(), half_b);
         };
-        if (!pack_ab(ls.wa, ls.off_wa) || !pack_ab(ls.wb, ls.off_wb))
+        if (!pack_ab(ls.wa, ls.off0_wa, ls.off1_wa) || !pack_ab(ls.wb, ls.off0_wb, ls.off1_wb))
             return fail("tp2_p2p gdn: alpha/beta pack failed");
 
         // 5. ssm_conv1d: [C, 4] F32 -> [C/2, 4] F32
@@ -896,12 +1005,12 @@ bool Tp2P2p::prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,
                     std::memcpy(dst + (size_t) dst_c * cb, h_src.data() + (size_t) src_c * cb, (size_t) qk_h * cb);
                 }
             }
-            if (!upload_both(ls.off_wc, h_dst0.data(), h_dst1.data(), half_b))
+            if (!upload_both(ls.off0_wc, ls.off1_wc, h_dst0.data(), h_dst1.data(), half_b))
                 return fail("tp2_p2p gdn: conv H2D failed");
         }
 
         // 6. ssm_dt / ssm_a: [HV] F32 -> [HV/2] F32
-        auto pack_vec = [&](const WeightRef* wr, uint64_t off) -> bool {
+        auto pack_vec = [&](const WeightRef* wr, uint64_t off0, uint64_t off1) -> bool {
             const size_t full_b = (size_t) HV * sizeof(float);
             const size_t half_b = (size_t) HV_h * sizeof(float);
             if (!copy_d2h(wr->data, full_b)) return false;
@@ -916,36 +1025,51 @@ bool Tp2P2p::prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,
                                 h_src.data() + (size_t) src_h * sizeof(float), (size_t) HK_h * sizeof(float));
                 }
             }
-            return upload_both(off, h_dst0.data(), h_dst1.data(), half_b);
+            return upload_both(off0, off1, h_dst0.data(), h_dst1.data(), half_b);
         };
-        if (!pack_vec(ls.wdt, ls.off_dt) || !pack_vec(ls.wsa, ls.off_sa))
+        if (!pack_vec(ls.wdt, ls.off0_dt, ls.off1_dt) || !pack_vec(ls.wsa, ls.off0_sa, ls.off1_sa))
             return fail("tp2_p2p gdn: dt/ssm_a pack failed");
 
         // 7. ssm_norm: [128] F32 (replicated)
         {
             const size_t nb = (size_t) kGdnS * sizeof(float);
             if (!copy_d2h(ls.wnm->data, nb)) return fail("tp2_p2p gdn: norm D2H failed");
-            if (!upload_both(ls.off_nm, h_src.data(), h_src.data(), nb))
+            if (!upload_both(ls.off0_nm, ls.off1_nm, h_src.data(), h_src.data(), nb))
                 return fail("tp2_p2p gdn: norm H2D failed");
         }
 
-        auto fill_ref = [&](GdnTp2ShardWeights& dst, void* base) {
-            uint8_t* b = static_cast<uint8_t*>(base);
-            dst.qkv_type  = ls.wqkv->native_type;
-            dst.gate_type = ls.wg->native_type;
-            dst.out_type  = ls.wout->native_type;
-            dst.w_qkv   = b + ls.off_qkv;
-            dst.w_gate  = b + ls.off_gate;
-            dst.w_out   = b + ls.off_out;
-            dst.w_alpha = reinterpret_cast<const uint16_t*>(b + ls.off_wa);
-            dst.w_beta  = reinterpret_cast<const uint16_t*>(b + ls.off_wb);
-            dst.w_conv  = reinterpret_cast<const float*>(b + ls.off_wc);
-            dst.dt      = reinterpret_cast<const float*>(b + ls.off_dt);
-            dst.ssm_a   = reinterpret_cast<const float*>(b + ls.off_sa);
-            dst.norm    = reinterpret_cast<const float*>(b + ls.off_nm);
-        };
-        fill_ref(w0[gi], arena0);
-        fill_ref(w1[gi], arena1);
+        {
+            uint8_t* b0 = static_cast<uint8_t*>(arena0);
+            w0[gi].zero_copy = ls.zc0;
+            w0[gi].qkv_type  = ls.wqkv->native_type;
+            w0[gi].gate_type = ls.wg->native_type;
+            w0[gi].out_type  = ls.wout->native_type;
+            w0[gi].w_qkv   = ls.zc0 ? ls.wqkv->native_data : (b0 + ls.off0_qkv);
+            w0[gi].w_gate  = ls.zc0 ? ls.wg->native_data   : (b0 + ls.off0_gate);
+            w0[gi].w_out   = ls.zc0 ? ls.wout->native_data : (b0 + ls.off0_out);
+            w0[gi].w_alpha = reinterpret_cast<const uint16_t*>(b0 + ls.off0_wa);
+            w0[gi].w_beta  = reinterpret_cast<const uint16_t*>(b0 + ls.off0_wb);
+            w0[gi].w_conv  = reinterpret_cast<const float*>(b0 + ls.off0_wc);
+            w0[gi].dt      = reinterpret_cast<const float*>(b0 + ls.off0_dt);
+            w0[gi].ssm_a   = reinterpret_cast<const float*>(b0 + ls.off0_sa);
+            w0[gi].norm    = reinterpret_cast<const float*>(b0 + ls.off0_nm);
+        }
+        {
+            uint8_t* b1 = static_cast<uint8_t*>(arena1);
+            w1[gi].zero_copy = false;
+            w1[gi].qkv_type  = ls.wqkv->native_type;
+            w1[gi].gate_type = ls.wg->native_type;
+            w1[gi].out_type  = ls.wout->native_type;
+            w1[gi].w_qkv   = b1 + ls.off1_qkv;
+            w1[gi].w_gate  = b1 + ls.off1_gate;
+            w1[gi].w_out   = b1 + ls.off1_out;
+            w1[gi].w_alpha = reinterpret_cast<const uint16_t*>(b1 + ls.off1_wa);
+            w1[gi].w_beta  = reinterpret_cast<const uint16_t*>(b1 + ls.off1_wb);
+            w1[gi].w_conv  = reinterpret_cast<const float*>(b1 + ls.off1_wc);
+            w1[gi].dt      = reinterpret_cast<const float*>(b1 + ls.off1_dt);
+            w1[gi].ssm_a   = reinterpret_cast<const float*>(b1 + ls.off1_sa);
+            w1[gi].norm    = reinterpret_cast<const float*>(b1 + ls.off1_nm);
+        }
     }
 
     auto& st = gdn_store();
@@ -956,8 +1080,8 @@ bool Tp2P2p::prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,
     st.w0 = std::move(w0);
     st.w1 = std::move(w1);
     st.ready = true;
-    std::fprintf(stderr, "strata tp2_p2p: GDN TP=2 weights sharded: %zu layers, %.1f MiB per GPU (dev%d + dev%d)\n",
-                 st.w0.size(), (double) total_per_gpu / 1048576.0, dev0, dev1);
+    std::fprintf(stderr, "strata tp2_p2p: GDN TP=2 weights sharded: %zu layers, %.1f MiB on dev%d (zero-copy) + %.1f MiB on dev%d\n",
+                 st.w0.size(), (double) total_dev0 / 1048576.0, dev0, (double) total_dev1 / 1048576.0, dev1);
     return true;
 #endif
 }
@@ -1040,9 +1164,9 @@ bool Tp2P2p::init(int dev0, int dev1, int64_t n_embd, int64_t n_vocab, int64_t n
 
     const int64_t max_in = std::max<int64_t>(n_embd, kMaxDenseIn);
     const size_t xq_bytes = (size_t) max_t * (size_t) (max_in / 32) * 36;
-    const size_t hl_bytes = (size_t) max_t * (size_t) n_vocab * sizeof(float);
-    const size_t h0_bytes = (size_t) max_t * (size_t) n_out0 * sizeof(float);
-    const size_t h1_bytes = (size_t) max_t * (size_t) n_out1 * sizeof(float);
+    const size_t hl_bytes = ((size_t) max_t * (size_t) n_vocab + 4u) * sizeof(float);
+    const size_t h0_bytes = ((size_t) max_t * (size_t) n_out0 + 4u) * sizeof(float);
+    const size_t h1_bytes = ((size_t) max_t * (size_t) n_out1 + 4u) * sizeof(float);
     const size_t part_bytes = (size_t) max_t * (size_t) n_embd * sizeof(float);
     const size_t mmvq_bytes = (size_t) max_t * (size_t) kMaxDenseOutHalf * sizeof(float);
 
@@ -1368,18 +1492,31 @@ void Tp2P2p::record_gdn_layer_dev0(int gi, const float* xm_dev0, const void* xq_
     float* state0 = d0_gdn_state_ + (size_t) gi * gdn_floats_half_;
     float* conv0 = state0 + (uint64_t) kGdnS * (uint64_t) gdn_hv_half_ * (uint64_t) kGdnS;
 
-    strata::kernels::native_mmvq(w.qkv_type, w.w_qkv, xq_dev0, qkv0, n_embd_, gdn_c_half_, n_tok, s0);
+    const int qk_chunk = gdn_hk_half_ * kGdnS;
+    if (w.zero_copy) {
+        strata::kernels::native_mmvq_gdn_row_shard0(w.qkv_type, w.w_qkv, xq_dev0, qkv0, n_embd_, gdn_c_half_, qk_chunk, n_tok, s0);
+    } else {
+        strata::kernels::native_mmvq(w.qkv_type, w.w_qkv, xq_dev0, qkv0, n_embd_, gdn_c_half_, n_tok, s0);
+    }
     strata::kernels::gdn_conv_ab_multi(conv0, qkv0, w.w_conv, h0, gdn_c_half_, 2 * gdn_hk_half_, eps,
                                        n_tok, 0, false, xm_dev0, w.w_alpha, w.w_beta, w.dt, w.ssm_a,
                                        gate0, beta0, n_embd_, gdn_hv_half_, s0);
-    strata::kernels::native_mmvq(w.gate_type, w.w_gate, xq_dev0, z0, n_embd_, gdn_zv_half_, n_tok, s0);
+    if (w.zero_copy) {
+        strata::kernels::native_mmvq_gdn_row_shard0(w.gate_type, w.w_gate, xq_dev0, z0, n_embd_, gdn_zv_half_, qk_chunk, n_tok, s0);
+    } else {
+        strata::kernels::native_mmvq(w.gate_type, w.w_gate, xq_dev0, z0, n_embd_, gdn_zv_half_, n_tok, s0);
+    }
     strata::kernels::gdn_step_norm_multi(state0, h0, gdn_c_half_, gate0, beta0, z0, w.norm, eps, y0,
                                          gdn_hk_half_, gdn_hv_half_, n_tok, nullptr, s0, 0,
                                          qfuse_out ? xq_out0 : nullptr);
     if (!qfuse_out) {
         strata::kernels::native_quantize_q8_1(y0, xq_out0, gdn_zv_half_, n_tok, s0);
     }
-    strata::kernels::native_mmvq(w.out_type, w.w_out, xq_out0, bo_dev0, gdn_zv_half_, n_embd_, n_tok, s0);
+    if (w.zero_copy) {
+        strata::kernels::native_mmvq_gdn_col_shard0(w.out_type, w.w_out, xq_out0, bo_dev0, gdn_zv_half_, n_embd_, qk_chunk, n_tok, s0);
+    } else {
+        strata::kernels::native_mmvq(w.out_type, w.w_out, xq_out0, bo_dev0, gdn_zv_half_, n_embd_, n_tok, s0);
+    }
 
     // 3. Wait for GPU1 partial bo and add into bo_dev0
     tp2_wait_and_add_f4_kernel<<<1, 256, 0, s0>>>(
@@ -1484,8 +1621,9 @@ bool Tp2P2p::capture_peer_graph(cudaGraphExec_t& out_exec, std::string& err) {
             if (op.kind == OpKind::HeadChunk) {
                 strata::kernels::native_mmvq(op.type, op.w_peer, d1_xq_, d1_head_logits_,
                                              op.n_in, op.n_out1, op.ncols, stream1_);
+                const int cols4 = (op.ncols == 1) ? ((op.n_out1 + 3) / 4) : (op.n_out1 / 4);
                 tp2_scatter_rows_signal_kernel<<<64, 256, 0, stream1_>>>(
-                    d1_head_logits_, op.dst_dev0, op.ncols, op.n_out1 / 4, op.dst_stride / 4, op.dst_col_off / 4,
+                    d1_head_logits_, op.dst_dev0, op.ncols, cols4, op.dst_stride / 4, op.dst_col_off / 4,
                     d1_seq_, d1_done_cnt_, d0_flag_);
             } else if (op.kind == OpKind::DenseMmvq) {
                 strata::kernels::native_mmvq(op.type, op.w_peer, d1_xq_, d1_mmvq_out_,

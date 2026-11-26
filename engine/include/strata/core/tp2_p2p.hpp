@@ -33,6 +33,7 @@ struct SharedTp2Weights {
 
 /// Per-layer GDN weights sharded for one GPU (HK/2, HV/2, C/2, ZV/2).
 struct GdnTp2ShardWeights {
+    bool zero_copy = false;
     int qkv_type = -1;
     int gate_type = -1;
     int out_type = -1;
@@ -85,6 +86,7 @@ public:
     static bool gdn_env_enabled();
     static bool shared_env_enabled();
     static bool qsa_env_enabled();
+    static bool mtp_env_enabled();
 
     /// Prepare sharded GDN weights on GPU0 and GPU1 (call before expert_cache auto sizing).
     static bool prepare_gdn_weights(const ModelGeometry& g, const WeightTable& wt,

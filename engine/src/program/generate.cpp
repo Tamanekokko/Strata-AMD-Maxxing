@@ -9879,7 +9879,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto tp0 = Clock::now();
-        const int tp2_extra_res = strata::core::Tp2P2p::env_enabled() ? 128 : 0;
+        const int tp2_extra_res = strata::core::Tp2P2p::env_enabled() ? 384 : 0;
         if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib + tp2_extra_res, o.peer_slots,
                        err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());

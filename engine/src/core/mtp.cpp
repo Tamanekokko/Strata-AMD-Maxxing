@@ -198,7 +198,19 @@ MtpDrafter::~MtpDrafter() {
     if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
-    if (head_logits_) cudaFree(head_logits_);
+    if (mtp_tp2_.active()) {
+        mtp_tp2_.sync_peer();
+        const OnDevice on_peer(mtp_tp2_.dev1());
+        for (int i = 0; i < 9; ++i) {
+            if (round_peer_[i]) { (void) cudaGraphExecDestroy(round_peer_[i]); round_peer_[i] = nullptr; }
+            if (step_peer_[i]) { (void) cudaGraphExecDestroy(step_peer_[i]); step_peer_[i] = nullptr; }
+            if (round_peer_c_[i]) { (void) cudaGraphExecDestroy(round_peer_c_[i]); round_peer_c_[i] = nullptr; }
+            if (step_peer_c_[i]) { (void) cudaGraphExecDestroy(step_peer_c_[i]); step_peer_c_[i] = nullptr; }
+        }
+        if (owns_draft_head_ && dhead_peer_) { (void) cudaFree(dhead_peer_); dhead_peer_ = nullptr; }
+        mtp_tp2_.close();
+    }
+    if (owns_head_logits_ && head_logits_) cudaFree(head_logits_);
     if (owns_draft_head_ && dhead_) {
         strata::kernels::native_q6_k_unpack(dhead_);
         strata::kernels::native_q8_0_sm60_release(dhead_);
@@ -897,6 +909,55 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                              "(rt/draft_vocab.bin or --mtp-draft-vocab FILE is absent or empty, or STRATA_MTP_FULL_HEAD=1 excludes it); "
                              "drafting runs over the full head. Install a subset (tools/draft_vocab.py) to use it\n");
     }
+    if (head_->tp2() && Tp2P2p::mtp_env_enabled() && dhead_ != nullptr && n_dvocab_ > 1024 &&
+        (dhead_type_ == GGML_Q4_0 || dhead_type_ == GGML_Q8_0 || dhead_type_ == 14) && !mtp_tp2_.active()) {
+        const int dev1 = head_->peer_device();
+        const int out0 = (int) ((n_dvocab_ / 2) & ~3ll);
+        const int out1 = (int) (n_dvocab_ - out0);
+        const size_t cur_row_b = (dhead_type_ == GGML_Q4_0) ? ((size_t) (g_->n_embd / 32) * 18)
+                               : (dhead_type_ == GGML_Q8_0) ? ((size_t) (g_->n_embd / 32) * 34)
+                               : head_->row_bytes();
+        bool peer_ok = true;
+        if (shared != nullptr && shared->dhead_peer_ != nullptr) {
+            dhead_peer_ = shared->dhead_peer_;
+        } else {
+            const size_t bytes1 = (size_t) out1 * cur_row_b;
+            std::vector<uint8_t> tmp(bytes1);
+            if (cudaMemcpy(tmp.data(), dhead_ + (size_t) out0 * cur_row_b, bytes1, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                peer_ok = false;
+            }
+            if (peer_ok) {
+                const OnDevice on1(dev1);
+                if (cudaMalloc((void**) &dhead_peer_, bytes1) != cudaSuccess ||
+                    cudaMemcpy(dhead_peer_, tmp.data(), bytes1, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    if (dhead_peer_) { (void) cudaFree(dhead_peer_); dhead_peer_ = nullptr; }
+                    peer_ok = false;
+                }
+            }
+        }
+        if (peer_ok) {
+            std::string tp_err;
+            if (mtp_tp2_.init(device_, dev1, g_->n_embd, n_dvocab_, out0, out1, 1, tp_err)) {
+                mtp_n_out0_ = out0;
+                mtp_n_out1_ = out1;
+                if (owns_head_logits_ && head_logits_) {
+                    (void) cudaFree(head_logits_);
+                    head_logits_ = nullptr;
+                }
+                head_logits_ = mtp_tp2_.head_logits_dev0();
+                owns_head_logits_ = false;
+                std::fprintf(stderr, "strata mtp: RDNA4 2GPU P2P TP=2 draft head active (%d+%d rows, %.1f MiB on dev%d)\n",
+                             out0, out1, (double) ((size_t) out1 * cur_row_b) / 1048576.0, dev1);
+            } else {
+                std::fprintf(stderr, "strata mtp: tp2_p2p disabled (%s)\n", tp_err.c_str());
+                if (owns_draft_head_ && dhead_peer_) {
+                    const OnDevice on1(dev1);
+                    (void) cudaFree(dhead_peer_);
+                    dhead_peer_ = nullptr;
+                }
+            }
+        }
+    }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
     return true;
 }
@@ -1393,8 +1454,13 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (!q8_head) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-        native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
-                    (int) nv, T, cs);
+        if (sub && T == 1 && mtp_tp2_.active() && dhead_peer_ != nullptr) {
+            mtp_tp2_.record_head_chunk_dev0(dhead_type_, dhead_, dhead_peer_, xq_, head_logits_,
+                                            (int) N, mtp_n_out0_, mtp_n_out1_, (int) nv, 1, cs);
+        } else {
+            native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
+                        (int) nv, T, cs);
+        }
         g_mp.stamp(14, cs);
         if (coupled_rec_) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
@@ -1476,6 +1542,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
     g_mp.init();   // (its allocation before the capture)
+    if (mtp_tp2_.active()) mtp_tp2_.begin_record();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     g_mp.base = 0;
     bool ok = true;
@@ -1506,7 +1573,12 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
-    return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
+    if (!finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err)) return false;
+    if (mtp_tp2_.active()) {
+        cudaGraphExec_t& pexec = coupled ? round_peer_c_[T] : round_peer_[T];
+        if (!mtp_tp2_.capture_peer_graph(pexec, err)) return false;
+    }
+    return true;
 }
 
 // Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
@@ -1518,6 +1590,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     const int64_t HCN = g_->hc * g_->n_embd;
     const int row = max_t_ + j - 1;
     g_mp.init();
+    if (mtp_tp2_.active()) mtp_tp2_.begin_record();
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const MappedCopy in[2] = {{step_ + row * 4, m_step_ + row * 4, 4},
                               {pos_ + row * g_->n_head, m_pos_ + row * g_->n_head, g_->n_head}};
@@ -1531,7 +1604,12 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string& err) {
     if (ok) g_mp.stamp(16, cs_);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
-    return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
+    if (!finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err)) return false;
+    if (mtp_tp2_.active()) {
+        cudaGraphExec_t& pexec = coupled ? step_peer_c_[j] : step_peer_[j];
+        if (!mtp_tp2_.capture_peer_graph(pexec, err)) return false;
+    }
+    return true;
 }
 
 void MtpDrafter::kv_restore(int64_t upto) {
@@ -1813,11 +1891,19 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
     int n = 0;
     if (min_p <= 0.0f && !chain_rule_ && max_steps > 0) {
+        if (mtp_tp2_.active()) {
+            cudaGraphExec_t pexec = cp ? round_peer_c_[T] : round_peer_[T];
+            if (pexec && !mtp_tp2_.launch_peer_graph(pexec, err)) return false;
+        }
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
         for (int j = 1; j < max_steps; ++j) {
+            if (mtp_tp2_.active()) {
+                cudaGraphExec_t pexec = cp ? step_peer_c_[j] : step_peer_[j];
+                if (pexec && !mtp_tp2_.launch_peer_graph(pexec, err)) return false;
+            }
             if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
                 err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -1854,6 +1940,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (dt) g_dt.pre_ms += hms(t0);
         if (dt) cudaEventRecord(g_dt.eb[0], cs_);
         Clock::time_point tl = Clock::now();
+        if (mtp_tp2_.active()) {
+            cudaGraphExec_t pexec = cp ? round_peer_c_[T] : round_peer_[T];
+            if (pexec && !mtp_tp2_.launch_peer_graph(pexec, err)) return false;
+        }
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -1883,6 +1973,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
             tl = Clock::now();
+            if (mtp_tp2_.active()) {
+                cudaGraphExec_t pexec = cp ? step_peer_c_[j] : step_peer_[j];
+                if (pexec && !mtp_tp2_.launch_peer_graph(pexec, err)) return false;
+            }
             if (cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) != cudaSuccess) {
                 err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -2021,9 +2115,11 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
+    if (mtp_tp2_.active() && round_peer_[T] && !mtp_tp2_.launch_peer_graph(round_peer_[T], err)) return false;
     bool ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
     if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
     for (int j = 1; ok && j < n_out; ++j) {
+        if (mtp_tp2_.active() && step_peer_[j] && !mtp_tp2_.launch_peer_graph(step_peer_[j], err)) return false;
         ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess;
         if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
     }
@@ -2050,8 +2146,10 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     const Clock::time_point t0 = Clock::now();
     if (!chain_live_) steps_seen_ = chain_n_;   // an ended chain's outputs are all in chain_tok_ (chain_poll)
     bool ok = true;
-    for (int j = chain_n_; ok && j < n_out; ++j)
+    for (int j = chain_n_; ok && j < n_out; ++j) {
+        if (mtp_tp2_.active() && step_peer_[j] && !mtp_tp2_.launch_peer_graph(step_peer_[j], err)) return false;
         ok = cudaGraphLaunch(step_exec_[j], cs_) == cudaSuccess && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+    }
     if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
         err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
         return false;
