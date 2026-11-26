@@ -1,8 +1,11 @@
 # Strata AMD Maxxing
 
-> Experimental AMD RDNA4 (`gfx1200`) 2-GPU P2P Tensor Parallelism & Wave32 kernel optimization fork based on [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.19` / engine `0.1.65`, MIT License).
+> Experimental AMD RDNA4 (`gfx1200`) **1-GPU & 2-GPU** Wave32 kernel + P2P Tensor Parallelism optimization fork based on [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.19` / engine `0.1.65`, MIT License).
 
-This repository focuses on squeezing maximum decode and prefill throughput out of **dual AMD Radeon RX 9060 XT 16GB (`gfx1200`)** on Linux with **ROCm 10.1.0**, specifically targeting **Qwen3.8-Flash-Next (IQ3_S + MTP `--spec 4`)**. CUDA compatibility is intentionally not a constraint for the new RDNA4-specific paths.
+This repository focuses on squeezing maximum decode and prefill throughput out of **AMD RDNA4 (`gfx1200`, verified on 1x and 2x Radeon RX 9060 XT 16GB)** on Linux with **ROCm 10.1.0**, targeting **Qwen3.8-Flash-Next (IQ3_S + MTP `--spec 4`)**.
+
+- **Single-GPU users**: works out of the box without `--peer-device`. All 2-GPU P2P paths are automatically bypassed, while every single-GPU RDNA4 kernel optimization (`gr_up_q8_rdna4_kernel`, `native_mmvq` unaligned `load_int_b2` + `Q6KTraits`, `EXPDEC`, `MEGAKERNEL`, `--mtp-q4 all`) remains active.
+- **Dual-GPU users**: pass `--peer-device 1` to automatically enable full HIP Graph-captured 2-GPU P2P Tensor Parallelism on top of the single-GPU optimizations.
 
 ## What's Inside
 
@@ -33,7 +36,36 @@ Compared against the previous `v0.2.19` gfx1200-optimized baseline on the same m
   - Medium prompt (`~2.5K–4.3K prompt, 256 tok`): `70.5 tok/s` (`35.58 ms/win`) → **`85.3–87.4 tok/s`** (`29.24–30.30 ms/win`)
 - **GPU0 Expert Cache**: `3,194` slots (with `--vision`; `3,266` without), maintaining **+76 slots** over the `3,118`-slot baseline.
 
-## Recommended Flags & Environment (2x RX 9060 XT 16GB)
+### Single-GPU Verification (1x RX 9060 XT 16GB, `HIP_VISIBLE_DEVICES=0`, ROCm 10.1.0)
+
+Verified end-to-end with `--peer-device` omitted (`--spec 4 --mtp-q4 all --kv int8 --kv-resident 131072 --pcie-frac 0.25`):
+- **Decode (`short_256`, 256 tok)**: **`57.3 tok/s`** (`37.55 ms/win`, 137/219 drafts accepted)
+- **Fixed-width `window warm-up` (ms)**: `1:33 | 2:41 | 3:42 | 4:46 | 5:52 | 6:57`
+- **GPU0 Expert Cache**: `3,174` slots (`802 MiB` VRAM free)
+
+## Recommended Flags & Environment
+
+### Single-GPU (1x RX 9060 XT 16GB / RDNA4)
+
+```bash
+# Key engine flags (omit --peer-device)
+--pcie-frac 0.25 --spec 4 --mtp-q4 all --kv int8
+
+# Key environment variables
+export STRATA_RDNA_Q6K=1
+export STRATA_RDNA_KQ_ALL=1
+export STRATA_VERIFY_DEVICE_HITS=1
+export STRATA_MEGAKERNEL=1
+export STRATA_EXPDEC_DOWN=1
+export STRATA_EXPDEC_D20=1
+export STRATA_EXPDEC_MINBLK=256
+export STRATA_ROUTE_RESIDENT=1
+export STRATA_ROUTE_RESIDENT_MTP=1
+export STRATA_HIP_WMMA=1
+export STRATA_HC_UPMIX=1
+```
+
+### Dual-GPU (2x RX 9060 XT 16GB)
 
 ```bash
 # Key engine flags
