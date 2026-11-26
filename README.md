@@ -1,3 +1,72 @@
+# Strata AMD Maxxing
+
+> Experimental AMD RDNA4 (`gfx1200`) 2-GPU P2P Tensor Parallelism & Wave32 kernel optimization fork based on [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.19` / engine `0.1.65`, MIT License).
+
+This repository focuses on squeezing maximum decode and prefill throughput out of **dual AMD Radeon RX 9060 XT 16GB (`gfx1200`)** on Linux with **ROCm 10.1.0**, specifically targeting **Qwen3.8-Flash-Next (IQ3_S + MTP `--spec 4`)**. CUDA compatibility is intentionally not a constraint for the new RDNA4-specific paths.
+
+## What's Inside
+
+1. **RDNA4 Dual-GPU P2P Tensor Parallelism (`engine/src/core/tp2_p2p.cu`)** — HIP Graph-captured lock-free P2P execution across GPU0 and GPU1:
+   - **Output Head TP=2**: 50/50 split (`124,160 + 124,160` rows) across both GPUs.
+   - **GDN 36-Layer Whole-Layer TP=2 (Zero-Copy on GPU0 + Wave32 Kernels)**: splits `HK=8+8`, `HV=24+24`, and GDN state (`56.1 MiB/GPU`). GPU0 reads directly from the native weight pointers (`11.3 MiB` vs `742.7 MiB` full copy) using dedicated RDNA4 Wave32 `rdna_q6k_gdn_shard0_kernel` / `rdna_kq_gdn_shard0_kernel` (`engine/src/kernels/cuda/rdna_mmvq.cu`), recovering `+289` GPU0 expert cache slots.
+   - **Shared Expert 48-Layer Async Overlap**: mirrors `139.0 MiB` to GPU1 (`0 MiB` on GPU0) and overlaps Shared Expert compute on GPU1 with MoE experts on GPU0.
+   - **QSA 12-Layer `attn_q` (25/75 Asymmetric Overlap) + `attn_o` (50/50 TP=2)**: mirrors `259.1 MiB` (`o: 71.9 MiB`) to GPU1 (`0 MiB` on GPU0).
+2. **RDNA4 `v_dot4_i32_iu8` (`sudot4`) + `tsum` Hyper-Connection `hc_up` Kernel (`engine/src/kernels/cuda/fused_gr.cu`)**:
+   - `gr_up_q8_rdna4_kernel<T, 2>` quantizes `lo` on the fly in LDS, halves weight VGPRs, and replaces FP32 dequant + per-token `warp_sum` with `sudot4` + single transposed butterfly (`tsum`).
+   - **0 MiB extra VRAM**, `-5.5..-8.0 us/read` (`-1..-2 ms/window`), default ON on `gfx12` (`STRATA_HC_Q8_RDNA4=0` disables).
+3. **gfx1200 Decode & Prefill Tuning Patch**:
+   - RDNA4 unaligned 32-bit `load_int_b2`, `Q6KTraits` register scales, dual-WMMA peer prefill (`STRATA_PF_PEER_FUSED=1`), and `STRATA_EXPDEC_DOWN/D20/MINBLK=256`.
+4. **Opt-in Experimental Switches** (measured and kept OFF by default because fixed P2P sync overhead exceeded compute savings on 16GB dual-9060XT):
+   - `STRATA_TP2_MTP=1`: 50/50 TP=2 for the Q4_0 MTP draft head.
+   - `STRATA_TP2_HC=1`: 50/50 TP=2 for Hyper-Connection `hc_up` (`159.4 MiB` on GPU1).
+
+## Measured Results (2x RX 9060 XT 16GB, ROCm 10.1.0, Qwen3.8-Flash-Next IQ3_S)
+
+Compared against the previous `v0.2.19` gfx1200-optimized baseline on the same machine (`--peer-device 1 --peer-reserve-mib 512 --spec 4 --kv int8 --kv-resident 131072 --pcie-frac 0.25`):
+
+- **Fixed-width `window warm-up` (ms, lower is better)**:
+  - `v0.2.19` gfx1200-opt baseline: `T=2: 39 | T=3: 31 | T=4: 33 | T=5: 39 | T=6: 39`
+  - **Strata AMD Maxxing (`--mtp-q4 all`, `STRATA_PEER_HOT=0.45`, `STRATA_PEER_HOT_AT=4154`)**:
+    - **`T=2: 34 | T=3: 28 | T=4: 31 | T=5: 34 | T=6: 36`** (**-3 to -5 ms** across all widths; `T=2..6: 33 / 27 / 30 / 34 / 35` without vision)
+- **Decode throughput & window latency**:
+  - Short prompt (`256 tok`): `63.8 tok/s` (`33.14 ms/win`) → **`74.7–86.8 tok/s`** (`26.77–27.73 ms/win`)
+  - Medium prompt (`~2.5K–4.3K prompt, 256 tok`): `70.5 tok/s` (`35.58 ms/win`) → **`85.3–87.4 tok/s`** (`29.24–30.30 ms/win`)
+- **GPU0 Expert Cache**: `3,194` slots (with `--vision`; `3,266` without), maintaining **+76 slots** over the `3,118`-slot baseline.
+
+## Recommended Flags & Environment (2x RX 9060 XT 16GB)
+
+```bash
+# Key engine flags
+--peer-device 1 --peer-reserve-mib 512 --pcie-frac 0.25 --spec 4 --mtp-q4 all --kv int8
+
+# Key environment variables
+# Note: match STRATA_PEER_HOT_AT to GPU0 primary expert slot count (~4154 on 16GB RX 9060 XT;
+# upstream default 8700 targets 32GB cards and misplaces hot experts on 16GB cards).
+export STRATA_PEER_HOT=0.45
+export STRATA_PEER_HOT_AT=4154
+export STRATA_RDNA_Q6K=1
+export STRATA_RDNA_KQ_ALL=1
+export STRATA_VERIFY_DEVICE_HITS=1
+export STRATA_MEGAKERNEL=1
+export STRATA_PF_PEER_FUSED=1
+export STRATA_EXPDEC_DOWN=1
+export STRATA_EXPDEC_D20=1
+export STRATA_EXPDEC_MINBLK=256
+export STRATA_ROUTE_RESIDENT=1
+export STRATA_ROUTE_RESIDENT_MTP=1
+export STRATA_HIP_WMMA=1
+export STRATA_HC_UPMIX=1
+```
+
+### Runtime Toggle Knobs
+- `STRATA_TP2_P2P=0`: disable all 2-GPU P2P TP=2 paths.
+- `STRATA_TP2_GDN=0` / `STRATA_TP2_SHARED=0` / `STRATA_TP2_QSA=0` / `STRATA_TP2_QSA_O=0`: disable individual TP=2 components.
+- `STRATA_HC_Q8_RDNA4=0`: revert `hc_up` to `gr_up_q8_q32_kernel`.
+- `STRATA_TP2_HC=1` / `STRATA_TP2_MTP=1`: opt-in experimental TP=2 paths.
+
+---
+
+<!-- Upstream Strata README below -->
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
