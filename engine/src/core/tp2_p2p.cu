@@ -182,6 +182,79 @@ __global__ void tp2_wait_flag_kernel(uint32_t* __restrict__ my_seq,
     __threadfence_system();
 }
 
+// Fused wait + uncached->cached copy on GPU1 (1 block, 256 threads).
+// Eliminates L1/L2 bypass DRAM storms when hundreds of GEMV workgroups read d1_xq_ / d1_gdn_xm_ / d1_sh_xm_.
+__global__ void tp2_wait_copy1_cached_kernel(uint32_t* __restrict__ my_seq,
+                                             volatile uint32_t* __restrict__ my_flag,
+                                             const uint8_t* __restrict__ src,
+                                             uint8_t* __restrict__ dst,
+                                             size_t bytes) {
+    if (threadIdx.x == 0) {
+        const uint32_t want = *my_seq + 1u;
+        *my_seq = want;
+#if defined(__HIP_PLATFORM_AMD__)
+        const long long t0 = wall_clock64();
+        const long long limit = 500000000LL;
+        while (*my_flag < want) {
+            __builtin_amdgcn_s_sleep(1);
+            if (wall_clock64() - t0 > limit) break;
+        }
+#else
+        while (*my_flag < want) {}
+#endif
+        __threadfence_system();
+    }
+    __syncthreads();
+    const size_t n16 = bytes >> 4;
+    const uint4* __restrict__ s16 = reinterpret_cast<const uint4*>(src);
+    uint4* __restrict__ d16 = reinterpret_cast<uint4*>(dst);
+    for (size_t i = threadIdx.x; i < n16; i += blockDim.x) d16[i] = s16[i];
+    const size_t off = n16 << 4;
+    for (size_t i = off + threadIdx.x * 4; i + 4 <= bytes; i += blockDim.x * 4) {
+        *reinterpret_cast<uint32_t*>(dst + i) = *reinterpret_cast<const uint32_t*>(src + i);
+    }
+}
+
+__global__ void tp2_wait_copy2_cached_kernel(uint32_t* __restrict__ my_seq,
+                                             volatile uint32_t* __restrict__ my_flag,
+                                             const uint8_t* __restrict__ src0,
+                                             uint8_t* __restrict__ dst0,
+                                             size_t bytes0,
+                                             const uint8_t* __restrict__ src1,
+                                             uint8_t* __restrict__ dst1,
+                                             size_t bytes1) {
+    if (threadIdx.x == 0) {
+        const uint32_t want = *my_seq + 1u;
+        *my_seq = want;
+#if defined(__HIP_PLATFORM_AMD__)
+        const long long t0 = wall_clock64();
+        const long long limit = 500000000LL;
+        while (*my_flag < want) {
+            __builtin_amdgcn_s_sleep(1);
+            if (wall_clock64() - t0 > limit) break;
+        }
+#else
+        while (*my_flag < want) {}
+#endif
+        __threadfence_system();
+    }
+    __syncthreads();
+    const size_t n16_0 = bytes0 >> 4;
+    const uint4* __restrict__ s0 = reinterpret_cast<const uint4*>(src0);
+    uint4* __restrict__ d0 = reinterpret_cast<uint4*>(dst0);
+    for (size_t i = threadIdx.x; i < n16_0; i += blockDim.x) d0[i] = s0[i];
+    for (size_t i = (n16_0 << 4) + threadIdx.x * 4; i + 4 <= bytes0; i += blockDim.x * 4) {
+        *reinterpret_cast<uint32_t*>(dst0 + i) = *reinterpret_cast<const uint32_t*>(src0 + i);
+    }
+    const size_t n16_1 = bytes1 >> 4;
+    const uint4* __restrict__ s1 = reinterpret_cast<const uint4*>(src1);
+    uint4* __restrict__ d1 = reinterpret_cast<uint4*>(dst1);
+    for (size_t i = threadIdx.x; i < n16_1; i += blockDim.x) d1[i] = s1[i];
+    for (size_t i = (n16_1 << 4) + threadIdx.x * 4; i + 4 <= bytes1; i += blockDim.x * 4) {
+        *reinterpret_cast<uint32_t*>(dst1 + i) = *reinterpret_cast<const uint32_t*>(src1 + i);
+    }
+}
+
 // Fused 1-block wait on GPU0 + bo += part_recv (for row-parallel partial sums).
 __global__ void tp2_wait_and_add_f4_kernel(const uint32_t* __restrict__ d0_seq,
                                            volatile uint32_t* __restrict__ d0_flag,
@@ -1230,11 +1303,11 @@ void Tp2P2p::close() {
         const OnDevice on1(dev1_);
         if (stream1_) { (void) hipStreamSynchronize(stream1_); (void) hipStreamDestroy(stream1_); stream1_ = nullptr; }
         auto f1 = [](auto*& p) { if (p) { (void) hipFree(p); p = nullptr; } };
-        f1(d1_seq_); f1(d1_flag_); f1(d1_done_cnt_); f1(d1_xq_); f1(d1_head_logits_); f1(d1_mmvq_out_);
-        f1(d1_gdn_state_); f1(d1_gdn_xm_); f1(d1_gdn_qkv_L_); f1(d1_gdn_h_L_);
+        f1(d1_seq_); f1(d1_flag_); f1(d1_done_cnt_); f1(d1_xq_); f1(d1_xq_cached_); f1(d1_head_logits_); f1(d1_mmvq_out_);
+        f1(d1_gdn_state_); f1(d1_gdn_xm_); f1(d1_gdn_xm_cached_); f1(d1_gdn_qkv_L_); f1(d1_gdn_h_L_);
         f1(d1_gdn_gate_L_); f1(d1_gdn_beta_L_); f1(d1_gdn_z_); f1(d1_gdn_y_);
         f1(d1_gdn_xq_out_); f1(d1_gdn_bo_); f1(d1_commit_);
-        f1(d1_sh_xm_); f1(d1_sh_gate_); f1(d1_sh_up_); f1(d1_sh_g_);
+        f1(d1_sh_xm_); f1(d1_sh_xm_cached_); f1(d1_sh_gate_); f1(d1_sh_up_); f1(d1_sh_g_);
         f1(d1_sh_out_); f1(d1_sh_xq_); f1(d1_sh_xil_); f1(d1_qsa_q1_);
         f1(d1_hc_lo_q_); f1(d1_hc_lo_d_);
         if (h1_commit_) { (void) hipHostFree(h1_commit_); h1_commit_ = nullptr; m1_commit_ = nullptr; }
@@ -1329,6 +1402,7 @@ bool Tp2P2p::init(int dev0, int dev1, int64_t n_embd, int64_t n_vocab, int64_t n
             hipExtMallocWithFlags((void**) &d1_flag_, 64, hipDeviceMallocUncached) != hipSuccess ||
             hipMalloc((void**) &d1_done_cnt_, 64) != hipSuccess ||
             hipExtMallocWithFlags((void**) &d1_xq_, xq_bytes, hipDeviceMallocUncached) != hipSuccess ||
+            hipMalloc((void**) &d1_xq_cached_, xq_bytes) != hipSuccess ||
             hipMalloc((void**) &d1_head_logits_, h1_bytes) != hipSuccess ||
             hipMalloc((void**) &d1_mmvq_out_, mmvq_bytes) != hipSuccess) {
             close();
@@ -1392,6 +1466,7 @@ bool Tp2P2p::init_gdn(const ModelGeometry& g, int max_t, std::string& err) {
         const OnDevice on1(dev1_);
         if (hipMalloc((void**) &d1_gdn_state_, state_bytes) != hipSuccess ||
             hipExtMallocWithFlags((void**) &d1_gdn_xm_, xm_bytes, hipDeviceMallocUncached) != hipSuccess ||
+            hipMalloc((void**) &d1_gdn_xm_cached_, xm_bytes) != hipSuccess ||
             hipMalloc((void**) &d1_gdn_qkv_L_, qkv_L_bytes) != hipSuccess ||
             hipMalloc((void**) &d1_gdn_h_L_, qkv_L_bytes) != hipSuccess ||
             hipMalloc((void**) &d1_gdn_gate_L_, gb_L_bytes) != hipSuccess ||
@@ -1441,6 +1516,7 @@ bool Tp2P2p::init_shared(const ModelGeometry& g, int max_t, std::string& err) {
     {
         const OnDevice on1(dev1_);
         if (hipExtMallocWithFlags((void**) &d1_sh_xm_, xm_bytes, hipDeviceMallocUncached) != hipSuccess ||
+            hipMalloc((void**) &d1_sh_xm_cached_, xm_bytes) != hipSuccess ||
             hipMalloc((void**) &d1_sh_gate_, ff_bytes) != hipSuccess ||
             hipMalloc((void**) &d1_sh_up_, ff_bytes) != hipSuccess ||
             hipMalloc((void**) &d1_sh_g_, (size_t) (max_t + 4) * sizeof(float)) != hipSuccess ||
@@ -1820,17 +1896,36 @@ bool Tp2P2p::capture_peer_graph(cudaGraphExec_t& out_exec, std::string& err) {
         return false;
     }
     try {
+        const bool cache_rx = [] {
+            const char* v = std::getenv("STRATA_TP2_CACHE_RX");
+            return v != nullptr && v[0] == '1';
+        }();
         for (const Op& op : ops_) {
-            tp2_wait_flag_kernel<true><<<1, 1, 0, stream1_>>>(d1_seq_, d1_flag_);
             if (op.kind == OpKind::HeadChunk) {
-                strata::kernels::native_mmvq(op.type, op.w_peer, d1_xq_, d1_head_logits_,
+                const uint8_t* xq_in = d1_xq_;
+                if (cache_rx) {
+                    const size_t xq_bytes = (size_t) op.ncols * (size_t) (op.n_in / 32) * 36;
+                    tp2_wait_copy1_cached_kernel<<<1, 256, 0, stream1_>>>(d1_seq_, d1_flag_, d1_xq_, d1_xq_cached_, xq_bytes);
+                    xq_in = d1_xq_cached_;
+                } else {
+                    tp2_wait_flag_kernel<true><<<1, 1, 0, stream1_>>>(d1_seq_, d1_flag_);
+                }
+                strata::kernels::native_mmvq(op.type, op.w_peer, xq_in, d1_head_logits_,
                                              op.n_in, op.n_out1, op.ncols, stream1_);
                 const int cols4 = (op.ncols == 1) ? ((op.n_out1 + 3) / 4) : (op.n_out1 / 4);
                 tp2_scatter_rows_signal_kernel<<<64, 256, 0, stream1_>>>(
                     d1_head_logits_, op.dst_dev0, op.ncols, cols4, op.dst_stride / 4, op.dst_col_off / 4,
                     d1_seq_, d1_done_cnt_, d0_flag_);
             } else if (op.kind == OpKind::DenseMmvq) {
-                strata::kernels::native_mmvq(op.type, op.w_peer, d1_xq_, d1_mmvq_out_,
+                const uint8_t* xq_in = d1_xq_;
+                if (cache_rx) {
+                    const size_t xq_bytes = (size_t) op.ncols * (size_t) (op.n_in / 32) * 36;
+                    tp2_wait_copy1_cached_kernel<<<1, 256, 0, stream1_>>>(d1_seq_, d1_flag_, d1_xq_, d1_xq_cached_, xq_bytes);
+                    xq_in = d1_xq_cached_;
+                } else {
+                    tp2_wait_flag_kernel<true><<<1, 1, 0, stream1_>>>(d1_seq_, d1_flag_);
+                }
+                strata::kernels::native_mmvq(op.type, op.w_peer, xq_in, d1_mmvq_out_,
                                              op.n_in, op.n_out1, op.ncols, stream1_);
                 const size_t out_bytes = (size_t) op.ncols * (size_t) op.n_out1 * sizeof(float);
                 tp2_push_bytes_signal_kernel<false><<<1, 256, 0, stream1_>>>(
@@ -1840,6 +1935,21 @@ bool Tp2P2p::capture_peer_graph(cudaGraphExec_t& out_exec, std::string& err) {
             } else if (op.kind == OpKind::GdnLayer) {
                 const int gi = op.gdn_idx;
                 const int n_tok = op.ncols;
+                const uint8_t* xq_in = d1_xq_;
+                const float* xm_in = d1_gdn_xm_;
+                if (cache_rx) {
+                    const size_t xq_bytes = (size_t) n_tok * (size_t) (n_embd_ / 32) * 36;
+                    const size_t xm_bytes = (size_t) n_tok * (size_t) n_embd_ * sizeof(float);
+                    tp2_wait_copy2_cached_kernel<<<1, 256, 0, stream1_>>>(
+                        d1_seq_, d1_flag_,
+                        d1_xq_, d1_xq_cached_, xq_bytes,
+                        reinterpret_cast<const uint8_t*>(d1_gdn_xm_),
+                        reinterpret_cast<uint8_t*>(d1_gdn_xm_cached_), xm_bytes);
+                    xq_in = d1_xq_cached_;
+                    xm_in = d1_gdn_xm_cached_;
+                } else {
+                    tp2_wait_flag_kernel<true><<<1, 1, 0, stream1_>>>(d1_seq_, d1_flag_);
+                }
                 const GdnTp2ShardWeights& w = gdn_store().w1[(size_t) gi];
                 float* state1 = d1_gdn_state_ + (size_t) gi * gdn_floats_half_;
                 float* conv1 = state1 + (uint64_t) kGdnS * (uint64_t) gdn_hv_half_ * (uint64_t) kGdnS;
@@ -1848,11 +1958,11 @@ bool Tp2P2p::capture_peer_graph(cudaGraphExec_t& out_exec, std::string& err) {
                 float* g1   = d1_gdn_gate_L_ + (size_t) gi * (size_t) max_t_ * (size_t) gdn_hv_half_;
                 float* b1   = d1_gdn_beta_L_ + (size_t) gi * (size_t) max_t_ * (size_t) gdn_hv_half_;
 
-                strata::kernels::native_mmvq(w.qkv_type, w.w_qkv, d1_xq_, qkv1, n_embd_, gdn_c_half_, n_tok, stream1_);
+                strata::kernels::native_mmvq(w.qkv_type, w.w_qkv, xq_in, qkv1, n_embd_, gdn_c_half_, n_tok, stream1_);
                 strata::kernels::gdn_conv_ab_multi(conv1, qkv1, w.w_conv, h1, gdn_c_half_, 2 * gdn_hk_half_, op.eps,
-                                                   n_tok, 0, false, d1_gdn_xm_, w.w_alpha, w.w_beta, w.dt, w.ssm_a,
+                                                   n_tok, 0, false, xm_in, w.w_alpha, w.w_beta, w.dt, w.ssm_a,
                                                    g1, b1, n_embd_, gdn_hv_half_, stream1_);
-                strata::kernels::native_mmvq(w.gate_type, w.w_gate, d1_xq_, d1_gdn_z_, n_embd_, gdn_zv_half_, n_tok, stream1_);
+                strata::kernels::native_mmvq(w.gate_type, w.w_gate, xq_in, d1_gdn_z_, n_embd_, gdn_zv_half_, n_tok, stream1_);
                 strata::kernels::gdn_step_norm_multi(state1, h1, gdn_c_half_, g1, b1, d1_gdn_z_, w.norm, op.eps,
                                                      d1_gdn_y_, gdn_hk_half_, gdn_hv_half_, n_tok, nullptr, stream1_,
                                                      0, op.qfuse_out ? (void*) d1_gdn_xq_out_ : nullptr);
@@ -1867,6 +1977,17 @@ bool Tp2P2p::capture_peer_graph(cudaGraphExec_t& out_exec, std::string& err) {
                     reinterpret_cast<uint8_t*>(d0_part_recv_),
                     bo_bytes, d1_seq_, d0_flag_);
             } else if (op.kind == OpKind::SharedExpert) {
+                const float* xm_in = d1_sh_xm_;
+                if (cache_rx) {
+                    const size_t xm_bytes = (size_t) op.ncols * (size_t) n_embd_ * sizeof(float);
+                    tp2_wait_copy1_cached_kernel<<<1, 256, 0, stream1_>>>(
+                        d1_seq_, d1_flag_,
+                        reinterpret_cast<const uint8_t*>(d1_sh_xm_),
+                        reinterpret_cast<uint8_t*>(d1_sh_xm_cached_), xm_bytes);
+                    xm_in = d1_sh_xm_cached_;
+                } else {
+                    tp2_wait_flag_kernel<true><<<1, 1, 0, stream1_>>>(d1_seq_, d1_flag_);
+                }
                 const SharedTp2Weights& sw = shared_store().w1[(size_t) op.layer_idx];
                 strata::kernels::NativeSharedWeights nsw;
                 nsw.gate_type = sw.gate_type; nsw.gate_data = sw.w_gate;
@@ -1875,7 +1996,7 @@ bool Tp2P2p::capture_peer_graph(cudaGraphExec_t& out_exec, std::string& err) {
                 nsw.q8_1      = d1_sh_xq_;
                 nsw.q8_1_il   = d1_sh_xil_;
                 strata::kernels::shared_expert_multi(
-                    op.ncols, d1_sh_xm_, nullptr, nsw, sw.w_gate_inp,
+                    op.ncols, xm_in, nullptr, nsw, sw.w_gate_inp,
                     d1_sh_gate_, d1_sh_up_, d1_sh_g_, d1_sh_out_,
                     n_embd_, sh_n_ff_, stream1_, nullptr, op.lfuse);
                 const size_t out_bytes = (size_t) op.ncols * (size_t) n_embd_ * sizeof(float);
@@ -1884,13 +2005,22 @@ bool Tp2P2p::capture_peer_graph(cudaGraphExec_t& out_exec, std::string& err) {
                     reinterpret_cast<uint8_t*>(d0_sh_recv_),
                     out_bytes, d1_seq_, d0_flag_);
             } else if (op.kind == OpKind::HcUp) {
+                tp2_wait_flag_kernel<true><<<1, 1, 0, stream1_>>>(d1_seq_, d1_flag_);
                 const uint8_t* w_up1 = hc_store().w1[(size_t) op.layer_idx].w_up1[op.gdn_idx];
                 strata::kernels::fused_gr_q8_up_peer1(
                     w_up1, op.ncols, d1_hc_lo_q_, d1_hc_lo_d_, d0_hc_sig_, stream1_);
                 tp2_signal_only_kernel<<<1, 1, 0, stream1_>>>(d1_seq_, d0_flag_);
             } else if (op.kind == OpKind::QsaQProj) {
+                const uint8_t* xq_in = d1_xq_;
+                if (cache_rx) {
+                    const size_t xq_bytes = (size_t) op.ncols * (size_t) (n_embd_ / 32) * 36;
+                    tp2_wait_copy1_cached_kernel<<<1, 256, 0, stream1_>>>(d1_seq_, d1_flag_, d1_xq_, d1_xq_cached_, xq_bytes);
+                    xq_in = d1_xq_cached_;
+                } else {
+                    tp2_wait_flag_kernel<true><<<1, 1, 0, stream1_>>>(d1_seq_, d1_flag_);
+                }
                 const QsaTp2Weights& qw = qsa_store().w1[(size_t) op.layer_idx];
-                strata::kernels::native_mmvq(qw.q_type, qw.w_q1, d1_xq_, d1_qsa_q1_,
+                strata::kernels::native_mmvq(qw.q_type, qw.w_q1, xq_in, d1_qsa_q1_,
                                              n_embd_, qw.q_out1, op.ncols, stream1_);
                 tp2_scatter_rows_signal_kernel<<<16, 256, 0, stream1_>>>(
                     d1_qsa_q1_, d0_qfull_, op.ncols, qw.q_out1 / 4, qw.q_total / 4, qw.q_out0 / 4,

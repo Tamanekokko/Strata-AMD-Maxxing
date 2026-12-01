@@ -238,11 +238,13 @@ private:
     uint32_t* d1_flag_ = nullptr;       // uncached
     uint32_t* d1_done_cnt_ = nullptr;
     uint8_t* d1_xq_ = nullptr;          // uncached: [max_t, (8192/32)*36]
+    uint8_t* d1_xq_cached_ = nullptr;   // cached copy for L1/L2 reuse across all GPU1 GEMV blocks
     float* d1_head_logits_ = nullptr;   // cached:   [max_t, n_out1]
     float* d1_mmvq_out_ = nullptr;      // cached:   [max_t, 8192]
     // GPU1 GDN buffers
     float* d1_gdn_state_ = nullptr;     // cached:   [n_gdn, gdn_floats_half]
     float* d1_gdn_xm_ = nullptr;        // uncached: [max_t, n_embd]
+    float* d1_gdn_xm_cached_ = nullptr; // cached copy for gdn_conv_ab_multi
     float* d1_gdn_qkv_L_ = nullptr;     // cached:   [n_gdn, max_t, c_half]
     float* d1_gdn_h_L_ = nullptr;       // cached:   [n_gdn, max_t, c_half]
     float* d1_gdn_gate_L_ = nullptr;    // cached:   [n_gdn, max_t, hv_half]
@@ -256,6 +258,7 @@ private:
     int32_t* m1_commit_ = nullptr;      // device alias for h1_commit_ on dev1
     // GPU1 Shared Expert buffers
     float* d1_sh_xm_ = nullptr;         // uncached: [max_t, n_embd]
+    float* d1_sh_xm_cached_ = nullptr;  // cached copy for shared_expert_multi
     float* d1_sh_gate_ = nullptr;       // cached:   [max_t, n_ff]
     float* d1_sh_up_ = nullptr;         // cached:   [max_t, n_ff]
     float* d1_sh_g_ = nullptr;          // cached:   [max_t + 4]
