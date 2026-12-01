@@ -58,7 +58,21 @@ __device__ __forceinline__ float wsum32(float v) {
 }
 
 __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) {
-    return *reinterpret_cast<const uint32_t*>(p);
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+}
+__device__ __forceinline__ uint2 ld64u(const uint8_t* p) {
+    uint2 v;
+    __builtin_memcpy(&v, p, 8);
+    return v;
+}
+bool rdna_r2_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_RDNA_R2");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return on;
 }
 
 __device__ __forceinline__ int dot4_s8(int w, int a, int acc) {
@@ -127,6 +141,60 @@ __global__ void __launch_bounds__(256) rdna_q6k_kernel(const uint8_t* __restrict
     }
 }
 
+template <int NC, int UNR = 2>
+__global__ void __launch_bounds__(256) rdna_q6k_r2_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
+                                                          float* __restrict__ y, int n_in, int n_out) {
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 2;
+    if (row0 >= n_out) return;
+    const bool has1 = (row0 + 1) < n_out;
+    const int nsb = n_in / QK, xs = n_in / 32;
+    const int n = lane >> 4, qd = (lane >> 2) & 3, l = (lane & 3) * 8;
+    const int ql_off = n * 64 + (qd & 1) * 32 + l;
+    const int qh_off = 128 + n * 32 + l;
+    const int sc_off = 192 + n * 8 + (l >> 4) + 2 * qd;
+    const int xb = n * 4 + qd, xi = l >> 2;
+    const int hs = 2 * qd, ns = (qd >= 2) ? 4 : 0;
+    float acc0[NC], acc1[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { acc0[c] = 0.0f; acc1[c] = 0.0f; }
+    const uint8_t* wr0 = w + (size_t) row0 * nsb * BB_Q6K;
+    const uint8_t* wr1 = w + (size_t) (has1 ? row0 + 1 : row0) * nsb * BB_Q6K;
+#pragma unroll UNR
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b0 = wr0 + (size_t) sb * BB_Q6K;
+        const uint8_t* b1 = wr1 + (size_t) sb * BB_Q6K;
+        const uint2 l0_a = ld64u(b0 + ql_off), h0_a = ld64u(b0 + qh_off);
+        const uint2 l0_b = ld64u(b1 + ql_off), h0_b = ld64u(b1 + qh_off);
+        const float ds0 = __half2float(*reinterpret_cast<const __half*>(b0 + 208)) * (float) (int) (int8_t) b0[sc_off];
+        const float ds1 = __half2float(*reinterpret_cast<const __half*>(b1 + 208)) * (float) (int) (int8_t) b1[sc_off];
+        auto unpack = [&](uint32_t lv, uint32_t hv) -> int {
+            const uint32_t lo = (lv >> ns) & 0x0f0f0f0fu;
+            const uint32_t hi = ((hv >> hs) & 0x03030303u) << 4;
+            return (int) ((((lo | hi) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        };
+        const int w00 = unpack(l0_a.x, h0_a.x), w01 = unpack(l0_a.y, h0_a.y);
+        const int w10 = unpack(l0_b.x, h0_b.x), w11 = unpack(l0_b.y, h0_b.y);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81* xb8 = x + (size_t) c * xs + sb * 8 + xb;
+            const int2 q2 = *reinterpret_cast<const int2*>(reinterpret_cast<const int*>(xb8->qs) + xi);
+            const float d8 = __low2float(xb8->ds);
+            int s0 = dot4_s8(w00, q2.x, 0); s0 = dot4_s8(w01, q2.y, s0);
+            int s1 = dot4_s8(w10, q2.x, 0); s1 = dot4_s8(w11, q2.y, s1);
+            acc0[c] = fmaf(ds0 * d8, (float) s0, acc0[c]);
+            acc1[c] = fmaf(ds1 * d8, (float) s1, acc1[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v0 = wsum32(acc0[c]), v1 = wsum32(acc1[c]);
+        if (lane == 0) {
+            y[(size_t) c * n_out + row0] = v0;
+            if (has1) y[(size_t) c * n_out + row0 + 1] = v1;
+        }
+    }
+}
 __device__ __forceinline__ uint32_t iq4_lut4(uint32_t idx) {
     const uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
     const uint32_t sel = idx & 0x07070707u;
@@ -245,9 +313,112 @@ __global__ void __launch_bounds__(256) rdna_kq_kernel(const uint8_t* __restrict_
     }
 }
 
+template <int FMT, int NC, int UNR = 2>
+__global__ void __launch_bounds__(256) rdna_kq_r2_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
+                                                         float* __restrict__ y, int n_in, int n_out) {
+    constexpr int BB_ = KFmt<FMT>::B;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 2;
+    if (row0 >= n_out) return;
+    const bool has1 = (row0 + 1) < n_out;
+    const int nsb = n_in / QK, xs = n_in / 32;
+    const int j = lane >> 2, l0 = (lane & 3) * 8;
+    float acc0[NC], acc1[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { acc0[c] = 0.0f; acc1[c] = 0.0f; }
+    const uint8_t* wr0 = w + (size_t) row0 * nsb * BB_;
+    const uint8_t* wr1 = w + (size_t) (has1 ? row0 + 1 : row0) * nsb * BB_;
+#pragma unroll UNR
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b0 = wr0 + (size_t) sb * BB_;
+        const uint8_t* b1 = wr1 + (size_t) sb * BB_;
+        int w00, w01, w10, w11;
+        float f1_0, f2_0 = 0.0f, f1_1, f2_1 = 0.0f;
+        if constexpr (FMT == 23) {
+            const int hl = l0 >= 16 ? 4 : 0;
+            const int qoff = 8 + 16 * j + (l0 & 15);
+            const uint2 qa = ld64u(b0 + qoff), qb = ld64u(b1 + qoff);
+            w00 = (int) iq4_lut4((qa.x >> hl) & 0x0f0f0f0fu);
+            w01 = (int) iq4_lut4((qa.y >> hl) & 0x0f0f0f0fu);
+            w10 = (int) iq4_lut4((qb.x >> hl) & 0x0f0f0f0fu);
+            w11 = (int) iq4_lut4((qb.y >> hl) & 0x0f0f0f0fu);
+            const uint16_t sh0 = *reinterpret_cast<const uint16_t*>(b0 + 2);
+            const uint16_t sh1 = *reinterpret_cast<const uint16_t*>(b1 + 2);
+            const int ls0 = ((b0[4 + j / 2] >> (4 * (j & 1))) & 0xf) | (((sh0 >> (2 * j)) & 3) << 4);
+            const int ls1 = ((b1[4 + j / 2] >> (4 * (j & 1))) & 0xf) | (((sh1 >> (2 * j)) & 3) << 4);
+            f1_0 = __half2float(*reinterpret_cast<const __half*>(b0)) * (float) (ls0 - 32);
+            f1_1 = __half2float(*reinterpret_cast<const __half*>(b1)) * (float) (ls1 - 32);
+        } else {
+            const int qo = (FMT == 12 ? 16 : 48) + (j >> 1) * 32 + l0, ns = 4 * (j & 1);
+            const uint2 qa = ld64u(b0 + qo), qb = ld64u(b1 + qo);
+            uint32_t v00 = (qa.x >> ns) & 0x0f0f0f0fu, v01 = (qa.y >> ns) & 0x0f0f0f0fu;
+            uint32_t v10 = (qb.x >> ns) & 0x0f0f0f0fu, v11 = (qb.y >> ns) & 0x0f0f0f0fu;
+            if constexpr (FMT == 13) {
+                const uint2 ha = ld64u(b0 + 16 + l0), hb = ld64u(b1 + 16 + l0);
+                v00 |= ((ha.x >> j) & 0x01010101u) << 4; v01 |= ((ha.y >> j) & 0x01010101u) << 4;
+                v10 |= ((hb.x >> j) & 0x01010101u) << 4; v11 |= ((hb.y >> j) & 0x01010101u) << 4;
+            }
+            w00 = (int) v00; w01 = (int) v01; w10 = (int) v10; w11 = (int) v11;
+            auto decode_dm = [&](const uint8_t* bp, float& f1, float& f2) {
+                const uint32_t s0 = ld32u(bp + 4), s1 = ld32u(bp + 8), s2 = ld32u(bp + 12);
+                auto sb8 = [&](int k) -> int {
+                    const uint32_t wd = k < 4 ? s0 : (k < 8 ? s1 : s2);
+                    return (int) ((wd >> (8 * (k & 3))) & 0xffu);
+                };
+                int sc, m;
+                if (j < 4) { sc = sb8(j) & 63; m = sb8(j + 4) & 63; }
+                else { sc = (sb8(j + 4) & 0xF) | ((sb8(j - 4) >> 6) << 4); m = (sb8(j + 4) >> 4) | ((sb8(j) >> 6) << 4); }
+                const float2 dm = __half22float2(*reinterpret_cast<const half2*>(bp));
+                f1 = dm.x * (float) sc;
+                f2 = dm.y * (float) m;
+            };
+            decode_dm(b0, f1_0, f2_0);
+            decode_dm(b1, f1_1, f2_1);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81* xb8 = x + (size_t) c * xs + sb * 8 + j;
+            const int2 q2 = *reinterpret_cast<const int2*>(reinterpret_cast<const int*>(xb8->qs) + (l0 >> 2));
+            const float d8 = __low2float(xb8->ds);
+            int s1_0 = dot4_s8(w00, q2.x, 0); s1_0 = dot4_s8(w01, q2.y, s1_0);
+            int s1_1 = dot4_s8(w10, q2.x, 0); s1_1 = dot4_s8(w11, q2.y, s1_1);
+            if constexpr (FMT == 23) {
+                acc0[c] = fmaf(d8 * f1_0, (float) s1_0, acc0[c]);
+                acc1[c] = fmaf(d8 * f1_1, (float) s1_1, acc1[c]);
+            } else {
+                int s2 = dot4_s8(0x01010101, q2.x, 0); s2 = dot4_s8(0x01010101, q2.y, s2);
+                acc0[c] = fmaf(d8, f1_0 * (float) s1_0 - f2_0 * (float) s2, acc0[c]);
+                acc1[c] = fmaf(d8, f1_1 * (float) s1_1 - f2_1 * (float) s2, acc1[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v0 = wsum32(acc0[c]), v1 = wsum32(acc1[c]);
+        if (lane == 0) {
+            y[(size_t) c * n_out + row0] = v0;
+            if (has1) y[(size_t) c * n_out + row0 + 1] = v1;
+        }
+    }
+}
 template <int FMT>
 void kq_launch_slice(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s,
                      const uint8_t* w2, float* y2, int n_out2) {
+    if constexpr (FMT != 21) {
+        if (w2 == nullptr && n_out >= 16 && rdna_r2_enabled()) {
+            const unsigned b2 = (unsigned) ((n_out + 15) / 16);
+            switch (ncols) {
+                case 1: rdna_kq_r2_kernel<FMT, 1><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out); return;
+                case 2: rdna_kq_r2_kernel<FMT, 2><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out); return;
+                case 3: rdna_kq_r2_kernel<FMT, 3><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out); return;
+                case 4: rdna_kq_r2_kernel<FMT, 4><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out); return;
+                case 5: rdna_kq_r2_kernel<FMT, 5><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out); return;
+                case 6: rdna_kq_r2_kernel<FMT, 6><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out); return;
+                case 7: rdna_kq_r2_kernel<FMT, 7><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out); return;
+                default: rdna_kq_r2_kernel<FMT, 8><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out); return;
+            }
+        }
+    }
     const unsigned blocks = (unsigned) ((n_out + 7) / 8 + (w2 ? (n_out2 + 7) / 8 : 0));
     switch (ncols) {
         case 1: rdna_kq_kernel<FMT, 1><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, w2, y2, n_out2); break;
@@ -440,6 +611,20 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
         const Q81* xc = x + (size_t) c0 * xs;
         float* yc = y + (size_t) c0 * n_out;
         float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
+        if (w2 == nullptr && n_out >= 16 && rdna_r2_enabled()) {
+            const unsigned b2 = (unsigned) ((n_out + 15) / 16);
+            switch (nc) {
+                case 1: rdna_q6k_r2_kernel<1><<<b2, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+                case 2: rdna_q6k_r2_kernel<2><<<b2, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+                case 3: rdna_q6k_r2_kernel<3><<<b2, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+                case 4: rdna_q6k_r2_kernel<4><<<b2, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+                case 5: rdna_q6k_r2_kernel<5><<<b2, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+                case 6: rdna_q6k_r2_kernel<6><<<b2, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+                case 7: rdna_q6k_r2_kernel<7><<<b2, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+                default: rdna_q6k_r2_kernel<8><<<b2, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            }
+            continue;
+        }
         switch (nc) {
             case 1: rdna_q6k_kernel<1><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
             case 2: rdna_q6k_kernel<2><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out, w2, y2c, n_out2); break;
@@ -593,8 +778,176 @@ __global__ void __launch_bounds__(256) rdna_kq_gdn_shard0_kernel(const uint8_t* 
     }
 }
 
+template <int NC, int MODE, int UNR = 2>
+__global__ void __launch_bounds__(256) rdna_q6k_gdn_shard0_r2_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
+                                                                     float* __restrict__ y, int n_in, int n_out, int chunk_sz) {
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 2;
+    if (row0 >= n_out) return;
+    const bool has1 = (row0 + 1) < n_out;
+    const int nsb = n_in / QK, xs = n_in / 32;
+    const int n = lane >> 4, qd = (lane >> 2) & 3, l = (lane & 3) * 8;
+    const int ql_off = n * 64 + (qd & 1) * 32 + l;
+    const int qh_off = 128 + n * 32 + l;
+    const int sc_off = 192 + n * 8 + (l >> 4) + 2 * qd;
+    const int xb = n * 4 + qd, xi = l >> 2;
+    const int hs = 2 * qd, ns = (qd >= 2) ? 4 : 0;
+    const int chunk_mask = (MODE == 1) ? ((chunk_sz / QK) - 1) : (chunk_sz - 1);
+    const int src_row0 = (MODE == 0) ? (((row0 & ~chunk_mask) << 1) | (row0 & chunk_mask)) : row0;
+    const int r1 = has1 ? (row0 + 1) : row0;
+    const int src_row1 = (MODE == 0) ? (((r1 & ~chunk_mask) << 1) | (r1 & chunk_mask)) : r1;
+    const int row_nsb = (MODE == 1) ? (2 * nsb) : nsb;
+    float acc0[NC], acc1[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { acc0[c] = 0.0f; acc1[c] = 0.0f; }
+    const uint8_t* wr0 = w + (size_t) src_row0 * row_nsb * BB_Q6K;
+    const uint8_t* wr1 = w + (size_t) src_row1 * row_nsb * BB_Q6K;
+#pragma unroll UNR
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int w_sb = (MODE == 1) ? (((sb & ~chunk_mask) << 1) | (sb & chunk_mask)) : sb;
+        const uint8_t* b0 = wr0 + (size_t) w_sb * BB_Q6K;
+        const uint8_t* b1 = wr1 + (size_t) w_sb * BB_Q6K;
+        const uint2 l0_a = ld64u(b0 + ql_off), h0_a = ld64u(b0 + qh_off);
+        const uint2 l0_b = ld64u(b1 + ql_off), h0_b = ld64u(b1 + qh_off);
+        const float ds0 = __half2float(*reinterpret_cast<const __half*>(b0 + 208)) * (float) (int) (int8_t) b0[sc_off];
+        const float ds1 = __half2float(*reinterpret_cast<const __half*>(b1 + 208)) * (float) (int) (int8_t) b1[sc_off];
+        auto unpack = [&](uint32_t lv, uint32_t hv) -> int {
+            const uint32_t lo = (lv >> ns) & 0x0f0f0f0fu;
+            const uint32_t hi = ((hv >> hs) & 0x03030303u) << 4;
+            return (int) ((((lo | hi) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        };
+        const int w00 = unpack(l0_a.x, h0_a.x), w01 = unpack(l0_a.y, h0_a.y);
+        const int w10 = unpack(l0_b.x, h0_b.x), w11 = unpack(l0_b.y, h0_b.y);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81* xb8 = x + (size_t) c * xs + sb * 8 + xb;
+            const int2 q2 = *reinterpret_cast<const int2*>(reinterpret_cast<const int*>(xb8->qs) + xi);
+            const float d8 = __low2float(xb8->ds);
+            int s0 = dot4_s8(w00, q2.x, 0); s0 = dot4_s8(w01, q2.y, s0);
+            int s1 = dot4_s8(w10, q2.x, 0); s1 = dot4_s8(w11, q2.y, s1);
+            acc0[c] = fmaf(ds0 * d8, (float) s0, acc0[c]);
+            acc1[c] = fmaf(ds1 * d8, (float) s1, acc1[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v0 = wsum32(acc0[c]), v1 = wsum32(acc1[c]);
+        if (lane == 0) {
+            y[(size_t) c * n_out + row0] = v0;
+            if (has1) y[(size_t) c * n_out + row0 + 1] = v1;
+        }
+    }
+}
+
+template <int FMT, int NC, int MODE, int UNR = 2>
+__global__ void __launch_bounds__(256) rdna_kq_gdn_shard0_r2_kernel(const uint8_t* __restrict__ w, const Q81* __restrict__ x,
+                                                                    float* __restrict__ y, int n_in, int n_out, int chunk_sz) {
+    constexpr int BB_ = KFmt<FMT>::B;
+    const int lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 2;
+    if (row0 >= n_out) return;
+    const bool has1 = (row0 + 1) < n_out;
+    const int nsb = n_in / QK, xs = n_in / 32;
+    const int j = lane >> 2, l0 = (lane & 3) * 8;
+    const int chunk_mask = (MODE == 1) ? ((chunk_sz / QK) - 1) : (chunk_sz - 1);
+    const int src_row0 = (MODE == 0) ? (((row0 & ~chunk_mask) << 1) | (row0 & chunk_mask)) : row0;
+    const int r1 = has1 ? (row0 + 1) : row0;
+    const int src_row1 = (MODE == 0) ? (((r1 & ~chunk_mask) << 1) | (r1 & chunk_mask)) : r1;
+    const int row_nsb = (MODE == 1) ? (2 * nsb) : nsb;
+    float acc0[NC], acc1[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { acc0[c] = 0.0f; acc1[c] = 0.0f; }
+    const uint8_t* wr0 = w + (size_t) src_row0 * row_nsb * BB_;
+    const uint8_t* wr1 = w + (size_t) src_row1 * row_nsb * BB_;
+#pragma unroll UNR
+    for (int sb = 0; sb < nsb; ++sb) {
+        const int w_sb = (MODE == 1) ? (((sb & ~chunk_mask) << 1) | (sb & chunk_mask)) : sb;
+        const uint8_t* b0 = wr0 + (size_t) w_sb * BB_;
+        const uint8_t* b1 = wr1 + (size_t) w_sb * BB_;
+        int w00, w01, w10, w11;
+        float f1_0, f2_0 = 0.0f, f1_1, f2_1 = 0.0f;
+        if constexpr (FMT == 23) {
+            const int hl = l0 >= 16 ? 4 : 0;
+            const int qoff = 8 + 16 * j + (l0 & 15);
+            const uint2 qa = ld64u(b0 + qoff), qb = ld64u(b1 + qoff);
+            w00 = (int) iq4_lut4((qa.x >> hl) & 0x0f0f0f0fu);
+            w01 = (int) iq4_lut4((qa.y >> hl) & 0x0f0f0f0fu);
+            w10 = (int) iq4_lut4((qb.x >> hl) & 0x0f0f0f0fu);
+            w11 = (int) iq4_lut4((qb.y >> hl) & 0x0f0f0f0fu);
+            const uint16_t sh0 = *reinterpret_cast<const uint16_t*>(b0 + 2);
+            const uint16_t sh1 = *reinterpret_cast<const uint16_t*>(b1 + 2);
+            const int ls0 = ((b0[4 + j / 2] >> (4 * (j & 1))) & 0xf) | (((sh0 >> (2 * j)) & 3) << 4);
+            const int ls1 = ((b1[4 + j / 2] >> (4 * (j & 1))) & 0xf) | (((sh1 >> (2 * j)) & 3) << 4);
+            f1_0 = __half2float(*reinterpret_cast<const __half*>(b0)) * (float) (ls0 - 32);
+            f1_1 = __half2float(*reinterpret_cast<const __half*>(b1)) * (float) (ls1 - 32);
+        } else {
+            const int qo = (FMT == 12 ? 16 : 48) + (j >> 1) * 32 + l0, ns = 4 * (j & 1);
+            const uint2 qa = ld64u(b0 + qo), qb = ld64u(b1 + qo);
+            uint32_t v00 = (qa.x >> ns) & 0x0f0f0f0fu, v01 = (qa.y >> ns) & 0x0f0f0f0fu;
+            uint32_t v10 = (qb.x >> ns) & 0x0f0f0f0fu, v11 = (qb.y >> ns) & 0x0f0f0f0fu;
+            if constexpr (FMT == 13) {
+                const uint2 ha = ld64u(b0 + 16 + l0), hb = ld64u(b1 + 16 + l0);
+                v00 |= ((ha.x >> j) & 0x01010101u) << 4; v01 |= ((ha.y >> j) & 0x01010101u) << 4;
+                v10 |= ((hb.x >> j) & 0x01010101u) << 4; v11 |= ((hb.y >> j) & 0x01010101u) << 4;
+            }
+            w00 = (int) v00; w01 = (int) v01; w10 = (int) v10; w11 = (int) v11;
+            auto decode_dm = [&](const uint8_t* bp, float& f1, float& f2) {
+                const uint32_t s0 = ld32u(bp + 4), s1 = ld32u(bp + 8), s2 = ld32u(bp + 12);
+                auto sb8 = [&](int k) -> int {
+                    const uint32_t wd = k < 4 ? s0 : (k < 8 ? s1 : s2);
+                    return (int) ((wd >> (8 * (k & 3))) & 0xffu);
+                };
+                int sc, m;
+                if (j < 4) { sc = sb8(j) & 63; m = sb8(j + 4) & 63; }
+                else { sc = (sb8(j + 4) & 0xF) | ((sb8(j - 4) >> 6) << 4); m = (sb8(j + 4) >> 4) | ((sb8(j) >> 6) << 4); }
+                const float2 dm = __half22float2(*reinterpret_cast<const half2*>(bp));
+                f1 = dm.x * (float) sc;
+                f2 = dm.y * (float) m;
+            };
+            decode_dm(b0, f1_0, f2_0);
+            decode_dm(b1, f1_1, f2_1);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const Q81* xb8 = x + (size_t) c * xs + sb * 8 + j;
+            const int2 q2 = *reinterpret_cast<const int2*>(reinterpret_cast<const int*>(xb8->qs) + (l0 >> 2));
+            const float d8 = __low2float(xb8->ds);
+            int s1_0 = dot4_s8(w00, q2.x, 0); s1_0 = dot4_s8(w01, q2.y, s1_0);
+            int s1_1 = dot4_s8(w10, q2.x, 0); s1_1 = dot4_s8(w11, q2.y, s1_1);
+            if constexpr (FMT == 23) {
+                acc0[c] = fmaf(d8 * f1_0, (float) s1_0, acc0[c]);
+                acc1[c] = fmaf(d8 * f1_1, (float) s1_1, acc1[c]);
+            } else {
+                int s2 = dot4_s8(0x01010101, q2.x, 0); s2 = dot4_s8(0x01010101, q2.y, s2);
+                acc0[c] = fmaf(d8, f1_0 * (float) s1_0 - f2_0 * (float) s2, acc0[c]);
+                acc1[c] = fmaf(d8, f1_1 * (float) s1_1 - f2_1 * (float) s2, acc1[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v0 = wsum32(acc0[c]), v1 = wsum32(acc1[c]);
+        if (lane == 0) {
+            y[(size_t) c * n_out + row0] = v0;
+            if (has1) y[(size_t) c * n_out + row0 + 1] = v1;
+        }
+    }
+}
 template <int MODE>
 void rdna_q6k_gdn_shard0_launch(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int chunk_sz, int nc, cudaStream_t s) {
+    if (n_out >= 16 && rdna_r2_enabled()) {
+        const unsigned b2 = (unsigned) ((n_out + 15) / 16);
+        switch (nc) {
+            case 1: rdna_q6k_gdn_shard0_r2_kernel<1, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+            case 2: rdna_q6k_gdn_shard0_r2_kernel<2, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+            case 3: rdna_q6k_gdn_shard0_r2_kernel<3, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+            case 4: rdna_q6k_gdn_shard0_r2_kernel<4, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+            case 5: rdna_q6k_gdn_shard0_r2_kernel<5, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+            case 6: rdna_q6k_gdn_shard0_r2_kernel<6, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+            case 7: rdna_q6k_gdn_shard0_r2_kernel<7, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+            default: rdna_q6k_gdn_shard0_r2_kernel<8, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+        }
+    }
     const unsigned blocks = (unsigned) ((n_out + 7) / 8);
     switch (nc) {
         case 1: rdna_q6k_gdn_shard0_kernel<1, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
@@ -610,6 +963,21 @@ void rdna_q6k_gdn_shard0_launch(const uint8_t* wb, const Q81* x, float* y, int n
 
 template <int FMT, int MODE>
 void rdna_kq_gdn_shard0_launch(const uint8_t* wb, const Q81* x, float* y, int n_in, int n_out, int chunk_sz, int nc, cudaStream_t s) {
+    if constexpr (FMT != 21) {
+        if (n_out >= 16 && rdna_r2_enabled()) {
+            const unsigned b2 = (unsigned) ((n_out + 15) / 16);
+            switch (nc) {
+                case 1: rdna_kq_gdn_shard0_r2_kernel<FMT, 1, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+                case 2: rdna_kq_gdn_shard0_r2_kernel<FMT, 2, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+                case 3: rdna_kq_gdn_shard0_r2_kernel<FMT, 3, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+                case 4: rdna_kq_gdn_shard0_r2_kernel<FMT, 4, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+                case 5: rdna_kq_gdn_shard0_r2_kernel<FMT, 5, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+                case 6: rdna_kq_gdn_shard0_r2_kernel<FMT, 6, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+                case 7: rdna_kq_gdn_shard0_r2_kernel<FMT, 7, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+                default: rdna_kq_gdn_shard0_r2_kernel<FMT, 8, MODE><<<b2, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); return;
+            }
+        }
+    }
     const unsigned blocks = (unsigned) ((n_out + 7) / 8);
     switch (nc) {
         case 1: rdna_kq_gdn_shard0_kernel<FMT, 1, MODE><<<blocks, 256, 0, s>>>(wb, x, y, n_in, n_out, chunk_sz); break;
