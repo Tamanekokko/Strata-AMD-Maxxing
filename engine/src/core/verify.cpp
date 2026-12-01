@@ -3936,7 +3936,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                     return false;
                 }
             }
-            if (now - a > std::chrono::seconds(20)) {
+            const auto verify_timeout = [] {
+#if defined(STRATA_USE_HIP)
+                constexpr int kDefSec = 30;
+#else
+                constexpr int kDefSec = 20;
+#endif
+                const char* e = std::getenv("STRATA_VERIFY_TIMEOUT_S");
+                const int sec = (e != nullptr && e[0] != '\0') ? std::atoi(e) : kDefSec;
+                return std::chrono::seconds(sec > 0 ? sec : kDefSec);
+            }();
+            if (now - a > verify_timeout) {
                 // #267: the caller ends the engine; no spin kernel may outlive it
 #if defined(STRATA_VERIFY_HGL)
                 trace_ev("TIMEOUT", k, l, (int64_t) (launch_o ? launch_o->query() : cudaStreamQuery(cs_)));
