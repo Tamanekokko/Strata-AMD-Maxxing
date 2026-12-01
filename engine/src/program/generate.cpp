@@ -14505,11 +14505,17 @@ int main(int argc, char** argv) {
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
                               : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch"
                               : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
-        if (fetch_off == nullptr && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
+        const char* p2p_sc = std::getenv("STRATA_P2P_DECODE_SCATTER");
+        const bool p2p_scatter_on = p2p_sc != nullptr && p2p_sc[0] != '\0' && p2p_sc[0] != '0';
+        const bool dev_hits_ok = d_res != nullptr && !o.spec_split && !multi_gpu && stages.empty() &&
+                                 !remote_opt && drive.d.remote_count == 0 && !o.adapt_async &&
+                                 o.pipeline_windows == 0 && o.batch == 0 && !p2p_scatter_on;
+        if (dev_hits_ok && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
-                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+                                     "(--pcie-frac 0: no plan/PCIe flag waits%s)\n",
+                             peer.valid() ? ", peer GPU active" : "");
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
@@ -23705,11 +23711,16 @@ int main(int argc, char** argv) {
         const char* fetch_off = d_res == nullptr ? "no residency table" : o.spec_split ? "--spec-split"
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
                               : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
-        if (fetch_off == nullptr && drive.d.pcie_num == 0 && drive.d.fs == nullptr && !ver.pcie_balance_on()) {
+        const char* p2p_sc_g = std::getenv("STRATA_P2P_DECODE_SCATTER");
+        const bool p2p_scatter_g = p2p_sc_g != nullptr && p2p_sc_g[0] != '\0' && p2p_sc_g[0] != '0';
+        const bool dev_hits_ok_g = d_res != nullptr && !o.spec_split && !multi_gpu &&
+                                   drive.d.remote_count == 0 && !p2p_scatter_g;
+        if (dev_hits_ok_g && drive.d.pcie_num == 0 && drive.d.fs == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
-                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+                                     "(--pcie-frac 0: no plan/PCIe flag waits%s)\n",
+                             drive.d.peer != nullptr ? ", peer GPU active" : "");
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
