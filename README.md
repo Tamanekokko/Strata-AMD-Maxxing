@@ -32,6 +32,10 @@ This repository focuses on squeezing maximum decode and prefill throughput out o
    - `STRATA_TP2_HC=1`: 50/50 TP=2 for Hyper-Connection `hc_up` (`159.4 MiB` on GPU1).
    - `STRATA_TP2_CACHE_RX=1`: fused GPU1 wait + uncached→cached RX buffer copy.
    - `STRATA_HIP_DYNAMIC_QUEUES=0`: sets `DEBUG_HIP_DYNAMIC_QUEUES=0` before HIP init (kept opt-in because forcing `=0` deadlocks ROCm 10.1.0 + 2-GPU P2P HIP Graph capture).
+7. **Opt-in `--loop-adapter` Recurrent Core Support (`engine/src/kernels/cuda/loop_adapter.cu`)**:
+   - Ported from [alesha-pro/Strata](https://github.com/alesha-pro/Strata) (`feat/looped-qwen4exp`, MIT License) to run the [Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) recurrent core adapter (`--loop-adapter ckpt_final.safetensors --loop-passes 2`, 64 effective layers on `T=2`).
+   - Combines the recurrent core adapter with all RDNA4 Wave32 kernel optimizations (`rdna_r2` MMVQ, `gr_up_q8_rdna4_kernel`, `v_perm_b32`, `IQ2_S` staged LUT, `dev_hits`, `--mtp-q4 all`) and `--peer-device 1` P2P TP=2 (Output Head + non-LoRA Shared Expert/QSA stay active; 36-layer GDN TP=2 is automatically bypassed while `--loop-adapter` is loaded because recurrent passes expand GDN state slots from 36 to `36 + 12*(T-1)`, i.e. 48 at `T=2`).
+   - Completely opt-in: omitting `--loop-adapter` leaves standard 1-GPU and 2-GPU P2P TP=2 paths unchanged. See [docs/LOOPED_ADAPTER.md](docs/LOOPED_ADAPTER.md).
 
 ## Measured Results (2x RX 9060 XT 16GB, ROCm 10.1.0, Qwen3.8-Flash-Next IQ3_S)
 
@@ -69,6 +73,16 @@ Verified end-to-end with `--peer-device` omitted (`--spec 4 --mtp-q4 all --kv in
 - **Decode (`short_256`, 256 tok)**: **`57.3 tok/s`** (`37.55 ms/win`, 137/219 drafts accepted)
 - **Fixed-width `window warm-up` (ms)**: `1:33 | 2:41 | 3:42 | 4:46 | 5:52 | 6:57`
 - **GPU0 Expert Cache**: `3,174` slots (`802 MiB` VRAM free)
+
+### Opt-in Looped Adapter (`--loop-adapter`, `T=2`, 64 Effective Layers, 2x RX 9060 XT 16GB)
+
+Compared on the same machine (`temperature=0`, identical prompts and greedy outputs, shared `--spec 4 --mtp-q4 all --kv int8 --kv-resident 131072 --loop-adapter ckpt_final.safetensors --loop-passes 2`): upstream `alesha-pro/Strata` (`feat/looped-qwen4exp`) cyclic `--layer-split auto` vs `Strata-AMD-Maxxing` (`--peer-device 1 --peer-reserve-mib 512 --pcie-frac 0`):
+- **Short prompt (`65 → 235 tok`)**: decode `41.3 tok/s` (`5.69 s`) → **`59.3 tok/s`** (`3.97 s`, **+43.6%**)
+- **36K long prompt (`36,158 → 118 tok`, `--prefill 4096` on cyclic split vs `--prefill 16384` on `--peer-device 1`)**:
+  - Prefill: `951.1 tok/s` (`38.0 s`) → **`1019.2 tok/s`** (`35.5 s`, **+7.2%**)
+  - Decode: `38.2 tok/s` → **`46.6 tok/s`** (**+22.0%**)
+  - Available host RAM headroom (64 GB RAM host): `~2.6 GiB` → **`~4.5 GiB`** (single-stage `--peer-device 1` avoids cyclic split's pinned inter-stage hand-off buffers).
+- **Non-looped regression check** (same binary without `--loop-adapter`): full 2-GPU P2P TP=2 (Head + GDN 36L + Shared Expert 48L + QSA 12L) stays active (`730 MiB` free VRAM, `window warm-up: 2:34 3:28 4:30 5:36 6:37 ms`).
 
 ## Recommended Flags & Environment
 
@@ -115,6 +129,14 @@ export STRATA_ROUTE_RESIDENT=1
 export STRATA_ROUTE_RESIDENT_MTP=1
 export STRATA_HIP_WMMA=1
 export STRATA_HC_UPMIX=1
+```
+
+### Opt-in Looped Adapter (`--loop-adapter`)
+
+Download `ckpt_final.safetensors` and `ckpt_final.json` from [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next), then append to the Single-GPU or Dual-GPU flags above:
+
+```bash
+--loop-adapter /path/to/ckpt_final.safetensors --loop-passes 2
 ```
 
 ### Runtime Toggle Knobs
