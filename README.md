@@ -1,6 +1,6 @@
 # Strata AMD Maxxing
 
-> Experimental AMD RDNA4 (`gfx1200`) **1-GPU & 2-GPU** Wave32 kernel + P2P Tensor Parallelism optimization fork based on [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.19` / engine `0.1.65` + selective upstream cherry-picks through `v0.2.23+`, MIT License).
+> Experimental AMD RDNA4 (`gfx1200`) **1-GPU & 2-GPU** Wave32 kernel + P2P Tensor Parallelism optimization fork based on [Niko1221/Strata](https://github.com/Niko1221/Strata) (`v0.2.19` / engine `0.1.65` + selective upstream cherry-picks through `v0.2.24`, MIT License).
 
 This repository focuses on squeezing maximum decode and prefill throughput out of **AMD RDNA4 (`gfx1200`, verified on 1x and 2x Radeon RX 9060 XT 16GB)** on Linux with **ROCm 10.1.0**, targeting **Qwen3.8-Flash-Next (IQ3_S + MTP `--spec 4`)**.
 
@@ -39,7 +39,19 @@ This repository focuses on squeezing maximum decode and prefill throughput out o
 
 ## Measured Results (2x RX 9060 XT 16GB, ROCm 10.1.0, Qwen3.8-Flash-Next IQ3_S)
 
-### Latest Update (`rdna_r2` MMVQ + Upstream AVX-512 Quant Cherry-Picks, 4-Leg Interleaved A/B)
+### Latest Update (v0.2.24 Cherry-Pick + Fused `plan+bell` / `router` + `IQ4_XS` EXPDEC, Bit-Exact A/B)
+
+On top of `rdna_r2`, with 0 MiB extra VRAM and 5/5 SHA-256 bit-exact outputs (`temperature=0`):
+- **Fused `resident_hits_plan` + `doorbell_publish_res` (`STRATA_FUSE_PLAN_BELL=1`)**: `float4` PCIe writes + direct `seq_val` store (no PCIe RMW) + early CPU wake cuts `plan+bell` by **49–57%** (`1.36–1.45 ms → 0.62–0.69 ms/window`).
+- **Fused `native_router_top10_multi` + `native_route_resident` (`STRATA_FUSE_ROUTE_RES=1`)**: 1 block/token (32 threads) eliminates 48 kernel launches/window (`router + plan+bell` combined: `2.39–2.49 ms → 1.98–2.01 ms/window`, **-17 to -19%**).
+- **`IQ4_XS` (type 23) `expdec_gu_kernel` coverage**: removes the last default-kernel fallback on `IQ3_S` packs.
+- **Upstream `v0.2.24` cherry-pick**: opt-in `--deterministic` / `STRATA_DETERMINISTIC=1` (`afb43ae35`).
+- **Measured gain vs prior `rdna_r2` build**:
+  - Window latency: `26.67 → 26.31 ms/win` / `28.83 → 28.41 ms/win` (**-0.36 to -0.42 ms/win**)
+  - Short prompt decode (`220–240 tok`): `73.4 → 74.4 tok/s`, `75.6 → 76.7 tok/s`, `94.6 → 96.0 tok/s` (**+1.3 to +1.5%**)
+  - Post-7.7K prefill decode: `109.5` → **`111.0–111.1 tok/s`** (**+1.4%**)
+
+### Previous Update (`rdna_r2` MMVQ + Upstream AVX-512 Quant Cherry-Picks, 4-Leg Interleaved A/B)
 
 Compared against the prior `Strata-AMD-Maxxing` build (with `v_perm_b32` + `IQ2_S` staged LUT + `dev_hits`, `--peer-device 1 --peer-reserve-mib 512 --pcie-frac 0 --spec 4 --mtp-q4 all --kv int8`, `temperature=0`, 0 MiB extra VRAM):
 
@@ -140,6 +152,9 @@ Download `ckpt_final.safetensors` and `ckpt_final.json` from [alesha-pro/Looped-
 ```
 
 ### Runtime Toggle Knobs
+- `STRATA_FUSE_PLAN_BELL=0`: disable fused `resident_hits_plan` + `doorbell_publish_res`.
+- `STRATA_FUSE_ROUTE_RES=0`: disable fused `native_router_top10_multi` + `native_route_resident`.
+- `--deterministic` / `STRATA_DETERMINISTIC=1`: opt-in deterministic mode (upstream `v0.2.24`).
 - `STRATA_RDNA_R2=0`: disable 2-row/warp Wave32 MMVQ (`rdna_r2`) and revert to 1-row/warp kernels.
 - `STRATA_TP2_P2P=0`: disable all 2-GPU P2P TP=2 paths.
 - `STRATA_TP2_GDN=0` / `STRATA_TP2_SHARED=0` / `STRATA_TP2_QSA=0` / `STRATA_TP2_QSA_O=0`: disable individual TP=2 components.
