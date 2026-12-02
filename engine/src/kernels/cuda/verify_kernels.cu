@@ -1647,6 +1647,129 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
     }
 }
 
+// Fused doorbell_publish_res (float4 PCIe write + direct seq_val store) + resident_hits_plan.
+// Runs with 256 threads (1 block); handles n <= PLAN_MAX (128 or 256).
+template <int PLAN_MAX, int BLOCK_T>
+__global__ void __launch_bounds__(BLOCK_T) resident_hits_plan_doorbell_kernel(
+    const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res, int n_expert,
+    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* __restrict__ pl,
+    long long capx, const float* __restrict__ x, int x_floats, float* __restrict__ x_out,
+    int32_t* __restrict__ ids_out, uint32_t* __restrict__ seq, uint32_t seq_val) {
+    constexpr int NW = PLAN_MAX / 32;
+    __shared__ int32_t s_ids[PLAN_MAX];
+    __shared__ int32_t s_excl[PLAN_MAX];
+    __shared__ int32_t s_wsum[NW];
+    const int tid = threadIdx.x;
+    int32_t eid = -1;
+    int32_t slot = -1;
+    int any_miss = 0;
+    if (tid < n) {
+        eid = ids[tid];
+        ids_out[tid] = eid;
+        slot = (res != nullptr && eid >= 0 && eid < n_expert) ? res[eid] : -1;
+        s_ids[tid] = slot >= 0 ? eid : -1;
+        if (slot < 0) any_miss = 1;
+    } else if (tid < PLAN_MAX) {
+        s_ids[tid] = -1;
+    }
+    // Step 1: Publish doorbell ASAP so CPU cold experts start immediately while GPU finishes plan.
+    if (__syncthreads_or(any_miss)) {
+        if ((x_floats & 3) == 0 && ((((uintptr_t) x) | ((uintptr_t) x_out)) & 15) == 0) {
+            const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+            float4* __restrict__ o4 = reinterpret_cast<float4*>(x_out);
+            const int n4 = x_floats >> 2;
+            for (int i = tid; i < n4; i += BLOCK_T) o4[i] = x4[i];
+        } else {
+            for (int i = tid; i < x_floats; i += BLOCK_T) x_out[i] = x[i];
+        }
+        __threadfence_system();
+    } else if (tid < n) {
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile uint32_t*) seq = seq_val;
+#if defined(__HIPCC__)
+        __threadfence_system();
+#endif
+    }
+    // Step 2: Build device hits plan (bit-identical to resident_hits_plan_kernel).
+    int first_j = tid;
+    int rank_in_group = 0;
+    int count_same = 0;
+    const bool hit = (tid < n && slot >= 0);
+    if (tid < PLAN_MAX) {
+        if (hit) {
+            for (int j = 0; j < n; ++j) {
+                if (s_ids[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < tid) ++rank_in_group;
+                    ++count_same;
+                }
+            }
+        }
+        const bool is_first = (hit && first_j == tid);
+        const int my_cnt = is_first ? count_same : 0;
+        const int my_pack = (my_cnt << 16) | (is_first ? 1 : 0);
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (lane == 31) s_wsum[warp] = pref;
+    }
+    __syncthreads();
+    if (tid < PLAN_MAX) {
+        int32_t* counts = pl;
+        int32_t* start = pl + 4;
+        int32_t* dst = start + capx + 1;
+        int32_t* tok = dst + capx;
+        const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+        unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+        int32_t* start2 = pl + ptr_off + 4 * capx;
+        const bool is_first = (hit && first_j == tid);
+        const int warp = tid >> 5;
+        if (is_first) {
+            int tot = s_excl[tid];
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                if (w < warp) tot += s_wsum[w];
+            }
+            const int grp_idx = tot & 0xffff;
+            const int ent_start = tot >> 16;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = ent_start;
+        }
+        if (hit) {
+            const int fj_warp = first_j >> 5;
+            int fj_tot = s_excl[first_j];
+#pragma unroll
+            for (int w = 0; w < NW; ++w) {
+                if (w < fj_warp) fj_tot += s_wsum[w];
+            }
+            const int out_idx = (fj_tot >> 16) + rank_in_group;
+            dst[out_idx] = tid;
+            tok[out_idx] = tid / k;
+        }
+        if (tid == 0) {
+            int tot = 0;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) tot += s_wsum[w];
+            const int groups = tot & 0xffff;
+            const int entries = tot >> 16;
+            start[groups] = entries;
+            start2[0] = entries;
+            counts[0] = groups;
+            counts[1] = entries;
+            counts[2] = 0;
+        }
+    }
+}
+
 template <int NT>
 __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __restrict__ ids, float* __restrict__ w,
                                                                const int32_t* __restrict__ res, int n_tok, int k,
@@ -1811,6 +1934,26 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
             ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
     }
     check("resident_hits_plan");
+}
+void resident_hits_plan_doorbell(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                                 const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
+                                 int32_t* plan, long long capx, const float* x, int64_t x_floats, float* x_out,
+                                 int32_t* ids_out, uint32_t* d_seq, uint32_t seq_val, void* stream) {
+    if (n_entries > kResidentPlanNarrow) {
+        if (n_entries <= kResidentPlanMax) {
+            resident_hits_plan_doorbell_kernel<kResidentPlanMax, 256><<<1, 256, 0, (cudaStream_t) stream>>>(
+                ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx,
+                x, (int) x_floats, x_out, ids_out, d_seq, seq_val);
+        } else {
+            std::fprintf(stderr, "resident_hits_plan_doorbell: %d entries, at most %d\n", n_entries, kResidentPlanMax);
+            std::exit(1);
+        }
+    } else {
+        resident_hits_plan_doorbell_kernel<kResidentPlanNarrow, 256><<<1, 256, 0, (cudaStream_t) stream>>>(
+            ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx,
+            x, (int) x_floats, x_out, ids_out, d_seq, seq_val);
+    }
+    check("resident_hits_plan_doorbell");
 }
 void route_tail_renorm(const int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int k, int n_expert,
                        int tail_rank, void* stream) {
