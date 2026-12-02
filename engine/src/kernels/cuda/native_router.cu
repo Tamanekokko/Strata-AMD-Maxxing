@@ -318,10 +318,124 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
         }
     }
 }
+__launch_bounds__(32)
+__global__ void route_multi_resident_k(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                       float* __restrict__ weights, const int32_t* __restrict__ res, int n_tok,
+                                       float margin, int lo, int hi, unsigned long long* stats) {
+    const int tk = (int) blockIdx.x;
+    if (tk >= n_tok) return;
+    const float* l = logits + (size_t) tk * 512;
+    int32_t* id = ids + (size_t) tk * 10;
+    float* wt = weights + (size_t) tk * 10;
+    const int lane = threadIdx.x;
+    float values[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) values[i] = l[lane + i * 32];
+    __syncwarp();
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
+    maximum = warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float selected = 0.0f, selected_sum = 0.0f;
+    int my[10];
+    for (int rank = 0; rank < 10; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < 16; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        my[rank] = expert;
+        if ((expert & 31) == lane) {
+            values[expert / 32] = -INFINITY;
+            selected_sum += best;
+        }
+        if (rank == lane) selected = best;
+    }
+    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+    const float inverse_selected_sum = 1.0f / selected_sum;
+    // Now run route_resident in-place (bit-identical to route_resident_k)
+    int swaps = 0, tail = 0, before = 0;
+    if (lane == 0)
+        for (int r = 0; r < 10; ++r) before += res[my[r]] < 0;
+    for (int r = lo; r <= hi && r < 10; ++r) {
+        const int e = my[r];
+        if (res[e] >= 0) continue;
+        if (lane == 0) ++tail;
+        float bv = -INFINITY;
+        int bi = -1;
+        for (int f = lane; f < 512; f += 32) {
+            if (res[f] < 0) continue;
+            bool used = false;
+            for (int q = 0; q < 10; ++q) used |= my[q] == f;
+            if (used) continue;
+            if (l[f] > bv) { bv = l[f]; bi = f; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) { bv = ov; bi = oi; }
+        }
+        if (lane == 0 && bi >= 0 && l[e] - bv <= margin) { my[r] = bi; ++swaps; }
+        my[r] = __shfl_sync(0xffffffffu, my[r], 0);
+    }
+    int after = 0;
+    if (lane == 0)
+        for (int r = 0; r < 10; ++r) after += res[my[r]] < 0;
+    const int sw = __shfl_sync(0xffffffffu, swaps, 0);
+    if (sw) {
+        if (lane == 0) {
+            float m = -INFINITY;
+            for (int r = 0; r < 10; ++r) m = fmaxf(m, l[my[r]]);
+            float ex[10], ssum = 0.0f;
+            for (int r = 0; r < 10; ++r) { ex[r] = expf(l[my[r]] - m); ssum += ex[r]; }
+            for (int r = 0; r < 10; ++r) wt[r] = ex[r] / ssum;
+        }
+    } else {
+        if (lane < 10) wt[lane] = selected * inverse_selected_sum;
+    }
+    if (lane == 0) {
+        for (int r = 0; r < 10; ++r) id[r] = my[r];
+        if (stats) {
+            atomicAdd(stats + 0, (unsigned long long) tail);
+            atomicAdd(stats + 1, (unsigned long long) sw);
+            atomicAdd(stats + 2, (unsigned long long) before);
+            atomicAdd(stats + 3, (unsigned long long) after);
+        }
+    }
+}
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
                            int rank_lo, int rank_hi, unsigned long long* stats, void* stream) {
     if (!stream || n_tok < 1 || !res_layer) throw std::invalid_argument("native_route_resident: bad arguments");
     route_resident_k<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, ids, weights, res_layer, n_tok, margin, rank_lo, rank_hi, stats);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void native_router_top10_multi_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer,
+                                        int n_tok, float margin, int rank_lo, int rank_hi, unsigned long long* stats,
+                                        void* stream) {
+    if (!stream || n_tok < 1 || !res_layer) throw std::invalid_argument("native_router_top10_multi_resident: bad arguments");
+    route_multi_resident_k<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(
         logits, ids, weights, res_layer, n_tok, margin, rank_lo, rank_hi, stats);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
